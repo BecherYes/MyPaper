@@ -1,6 +1,6 @@
 # Antigravity 科研论文 Worktree 分配与三端协同全指南
 
-针对 **“3–4 个月冲刺英文交叉 SCI/SSCI（DSS / ESWA / IJAIS）”** 以及你的硬件组合（**Mac + Windows RTX 3050 + Google Colab & Google AI Pro 2TB 云盘**），本指南为你设计了一套 **“零文件冲突、零数据重复拷贝、多 Agent 并行加速”** 的 Worktree 最佳实践方案。
+针对 **“3–4 个月单篇冲刺 + 中英文双轨布局（英文交叉 SCI/SSCI 如 DSS/ESWA/IJAIS + 中文核心 CSSCI/北大核心）”** 以及你的硬件组合（**Mac + Windows RTX 3050 + Google Colab & Google AI Pro 2TB 云盘**），本指南为你设计了一套 **“一套数据底座多篇复用、零文件冲突、多 Agent 并行加速”** 的 Worktree 最佳实践方案。
 
 ---
 
@@ -65,11 +65,16 @@ flowchart TD
    ```bash
    ./scripts/manage_worktrees.sh init-standard
    ```
-2. **按需单独创建某个实验对比 Worktree**（例如第 5 周想同时让两个 Agent 赛马对比“跨模态注意力”和“PU-GNN”两种架构）：
-   ```bash
-   ./scripts/manage_worktrees.sh create wt-exp-attn exp/cross-attention
-   ./scripts/manage_worktrees.sh create wt-exp-pugnn exp/pu-gnn
-   ```
+2. **按需单独创建实验赛马分支或“中文论文专属 Worktree”**：
+   - 例如第 5 周想同时让两个 Agent 赛马对比两种深度学习架构：
+     ```bash
+     ./scripts/manage_worktrees.sh create wt-exp-attn exp/cross-attention
+     ./scripts/manage_worktrees.sh create wt-exp-pugnn exp/pu-gnn
+     ```
+   - 又如底层 CSMAR 数据与 Colab 语义特征清洗完毕后，你想基于同一套 `_shared_data` 并行开启第二篇**中文核心论文（计量实证或中文信管交叉）**，只需一行命令即可开辟完全隔离且共享全部数据的中文专席：
+     ```bash
+     ./scripts/manage_worktrees.sh create wt-cn-paper feat/cn-core-paper
+     ```
 3. **在 Antigravity 界面中并行打开**：
    - 在 Antigravity 左侧边栏 **Projects** 中，将正在推进的 `.worktrees/wt-lit` 或 `.worktrees/wt-model` 添加为独立工作区会话；
    - 每个会话天然自动继承根目录的 `AGENTS.md` 科研规范（包含防跨期随机切分、防幻觉文献等铁律）。
