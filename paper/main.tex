@@ -1,0 +1,46 @@
+\documentclass[preprint,12pt,authoryear]{elsarticle}
+
+\usepackage{amssymb,amsmath,amsfonts}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{graphicx}
+\usepackage{hyperref}
+
+% Target Venue Options:
+% - Decision Support Systems (DSS)
+% - Expert Systems with Applications (ESWA)
+% - International Journal of Accounting Information Systems (IJAIS)
+\journal{Decision Support Systems}
+
+\begin{document}
+
+\begin{frontmatter}
+
+\title{[Working Title: Machine Learning / Deep Learning for Intelligent Auditing]}
+
+\author[inst1]{Author Name}
+\affiliation[inst1]{organization={School of Auditing / Management},
+            country={China}}
+
+\begin{abstract}
+% Structured Abstract (~150-250 words): Background -> Auditing Gap -> Proposed ML/DL Framework -> Empirical Findings -> Practical Audit Implications
+\end{abstract}
+
+\begin{keyword}
+Intelligent Auditing \sep Deep Learning \sep Decision Support \sep Explainable AI
+\end{keyword}
+
+\end{frontmatter}
+
+% Split into modular files so parallel Git Worktrees never hit merge conflicts
+\input{sections/01_introduction}
+\input{sections/02_literature_review}
+\input{sections/03_methodology}
+\input{sections/04_experiments}
+\input{sections/05_discussion_implications}
+\input{sections/06_conclusion}
+
+\bibliographystyle{elsarticle-harv}
+\bibliography{references}
+
+\end{document}

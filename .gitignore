@@ -1,0 +1,83 @@
+# ==========================================
+# 1. Shared Data & Large Artifacts (Never commit raw datasets or heavy weights)
+# ==========================================
+_shared_data/
+data
+*.csv
+*.tsv
+*.xlsx
+*.xls
+*.parquet
+*.feather
+*.pkl
+*.pickle
+*.h5
+*.hdf5
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
+*.bin
+*.sqlite
+*.db
+*.zip
+*.tar.gz
+*.7z
+
+# Allow small summary tables in results/tables/ if explicitly needed
+!results/tables/*.csv
+!results/tables/*.tex
+
+# ==========================================
+# 2. Local Git Worktrees Container
+# ==========================================
+.worktrees/
+
+# ==========================================
+# 3. Python / PyTorch / Jupyter / Virtual Envs
+# ==========================================
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.env
+.ipynb_checkpoints/
+wandb/
+lightning_logs/
+runs/
+logs/
+outputs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ==========================================
+# 4. LaTeX Build Artifacts (Keep .tex, .bib, .sty, .cls)
+# ==========================================
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.log
+*.out
+*.synctex.gz
+*.toc
+*.lof
+*.lot
+*.spl
+*.nav
+*.snm
+*.vrb
+paper/build/
+
+# ==========================================
+# 5. OS & Editor Metadata
+# ==========================================
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
