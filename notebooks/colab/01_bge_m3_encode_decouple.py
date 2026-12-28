@@ -1,12 +1,18 @@
-"""Colab L4 / CLI entry script for offline FP16 BGE-M3 encoding, EB decoupling & dual export.
+"""CLI entry script for offline BGE-M3 encoding (or loading precomputed raw vectors), EB decoupling & dual export.
 
-Usage (on Google Colab L4 with mounted Google Drive):
+Recommended Decoupled Workflow (Colab Free T4 -> Local Mac/PC CPU):
+    1. Run `notebooks/colab/01_bge_m3_encode_decouple.ipynb` on Colab T4 to produce
+       `raw_mda_embs.npy` and `raw_kam_embs.npy`.
+    2. Download them into `data/embeddings/` and run locally in seconds (zero GPU cost):
+       python notebooks/colab/01_bge_m3_encode_decouple.py \
+           --processed-dir data/processed \
+           --embeddings-dir data/embeddings \
+           --precomputed-raw-dir data/embeddings
+
+Usage (all-in-one adaptive GPU/MPS/CPU encoding + decoupling):
     python notebooks/colab/01_bge_m3_encode_decouple.py \
-        --processed-dir /content/drive/MyDrive/MyPaper_SharedData/processed \
-        --embeddings-dir /content/drive/MyDrive/MyPaper_SharedData/embeddings \
-        --model BAAI/bge-m3 \
-        --batch-size 128 \
-        --checkpoint-every-firms 1000
+        --processed-dir data/processed \
+        --embeddings-dir data/embeddings
 
 Usage (local Mac CPU smoke test with deterministic synthetic encoder):
     .venv/bin/python notebooks/colab/01_bge_m3_encode_decouple.py \
@@ -31,7 +37,7 @@ from src.data_pipeline.bge_m3_decouple import run_bge_m3_encode_and_decouple  # 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Colab L4 offline FP16 BGE-M3 encoding, Empirical Bayes decoupling & E1/C1-1 dual export."
+        description="Offline BGE-M3 encoding (or precomputed raw vector loading), EB decoupling & E1/C1-1 dual export."
     )
     parser.add_argument(
         "--processed-dir",
@@ -45,14 +51,25 @@ def main() -> None:
         default="data/embeddings",
         help="Target directory for shared_bge_m3_2017_2024.pt, checkpoints/, and mirrored panel_c1_div_mk.dta.",
     )
+    parser.add_argument(
+        "--precomputed-raw-dir",
+        type=str,
+        default=None,
+        help="Directory containing precomputed `raw_mda_embs.npy` and `raw_kam_embs.npy` from Colab Notebook (skips GPU encoding).",
+    )
     parser.add_argument("--model", type=str, default="BAAI/bge-m3", help="HuggingFace model ID or local cache path.")
-    parser.add_argument("--batch-size", type=int, default=64, help="Batch size (64 safe default; 128 when SDPA confirmed on L4 22.5GB).")
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=None,
+        help="Batch size (default: auto-selected by VRAM: 128 L4, 64 T4, 32 8GB/MPS, 16 4GB/CPU).",
+    )
     parser.add_argument("--max-length", type=int, default=512, help="Max token length per MD&A paragraph / KAM item.")
     parser.add_argument(
         "--checkpoint-every-firms",
         type=int,
         default=500,
-        help="Flush atomic Google Drive checkpoint every N unique companies (default: 500).",
+        help="Flush atomic checkpoint every N unique companies when encoding on-the-fly (default: 500).",
     )
     parser.add_argument("--eb-m1", type=float, default=5.0, help="Stage-1 Empirical Bayes prior strength m1.")
     parser.add_argument("--eb-m2", type=float, default=5.0, help="Stage-2 Empirical Bayes prior strength m2.")
@@ -69,6 +86,7 @@ def main() -> None:
         embeddings_dir=args.embeddings_dir,
         model_name_or_path=args.model,
         use_mock_encoder=args.mock_encoder,
+        precomputed_raw_dir=args.precomputed_raw_dir,
         batch_size=args.batch_size,
         max_length=args.max_length,
         checkpoint_every_firms=args.checkpoint_every_firms,

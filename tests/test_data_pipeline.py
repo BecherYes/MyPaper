@@ -276,16 +276,20 @@ def test_bge_m3_checkpoint_resume_energy_conservation_and_dual_exports(e2e_works
 
 
 def test_colab_notebook_json_and_cli_entry(tmp_path: Path, e2e_workspace: dict) -> None:
-    """Verify `01_bge_m3_encode_decouple.ipynb` is valid nbformat v4 JSON and `.py` CLI executes cleanly."""
+    """Verify `01_bge_m3_encode_decouple.ipynb` is standalone lightweight T4 nbformat v4 and CLI supports both modes."""
     repo_root = Path(__file__).resolve().parents[1]
     nb_path = repo_root / "notebooks" / "colab" / "01_bge_m3_encode_decouple.ipynb"
     cli_path = repo_root / "notebooks" / "colab" / "01_bge_m3_encode_decouple.py"
 
-    nb_json = json.loads(nb_path.read_text(encoding="utf-8"))
+    nb_text = nb_path.read_text(encoding="utf-8")
+    nb_json = json.loads(nb_text)
     assert nb_json["nbformat"] == 4
-    assert nb_json["metadata"]["colab"]["gpuType"] == "L4"
+    assert nb_json["metadata"]["colab"]["gpuType"] == "T4"
     assert len(nb_json["cells"]) >= 4
+    # Standalone Notebook must not require cloning the repo or importing src.data_pipeline
+    assert "src.data_pipeline" not in nb_text
 
+    # 1. On-the-fly CLI mode (`--mock-encoder`)
     cli_emb_out = tmp_path / "cli_emb_test"
     cmd = [
         sys.executable,
@@ -302,3 +306,32 @@ def test_colab_notebook_json_and_cli_entry(tmp_path: Path, e2e_workspace: dict) 
     assert "[BGE-M3 Encode & Orthogonal Decouple Complete]" in proc.stdout
     assert (cli_emb_out / "shared_bge_m3_2017_2024.pt").exists()
     assert (cli_emb_out / "panel_c1_div_mk.dta").exists()
+
+    # 2. Decoupled precomputed raw FP16 `.npy` mode (`--precomputed-raw-dir`)
+    raw_dir = tmp_path / "precomputed_raw"
+    raw_dir.mkdir()
+    mda_df = pd.read_parquet(e2e_workspace["proc_dir"] / "04_mda_segments.parquet")
+    kam_df = pd.read_parquet(e2e_workspace["proc_dir"] / "04_kam_items.parquet")
+    rng = np.random.default_rng(7)
+    raw_mda = rng.normal(size=(len(mda_df), 1024)).astype(np.float32)
+    raw_mda /= np.linalg.norm(raw_mda, axis=1, keepdims=True)
+    raw_kam = rng.normal(size=(len(kam_df), 1024)).astype(np.float32)
+    raw_kam /= np.linalg.norm(raw_kam, axis=1, keepdims=True)
+    np.save(raw_dir / "raw_mda_embs.npy", raw_mda.astype(np.float16))
+    np.save(raw_dir / "raw_kam_embs.npy", raw_kam.astype(np.float16))
+
+    precomp_out = tmp_path / "precomp_emb_out"
+    cmd_pre = [
+        sys.executable,
+        str(cli_path),
+        "--processed-dir",
+        str(e2e_workspace["proc_dir"]),
+        "--embeddings-dir",
+        str(precomp_out),
+        "--precomputed-raw-dir",
+        str(raw_dir),
+    ]
+    proc_pre = subprocess.run(cmd_pre, capture_output=True, text=True, check=True)
+    assert "precomputed_raw_npy" in proc_pre.stdout
+    assert (precomp_out / "shared_bge_m3_2017_2024.pt").exists()
+    assert (precomp_out / "panel_c1_div_mk.dta").exists()

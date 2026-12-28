@@ -146,13 +146,31 @@ class DeterministicMockBGEM3Encoder:
         return out
 
 
+def detect_optimal_batch_size(device: str) -> int:
+    """Auto-select a safe FP16 batch size for BGE-M3 (~1.2GB weights) based on device & VRAM."""
+    if device == "cuda":
+        import torch
+
+        vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+        if vram_gb >= 20.0:
+            return 128  # L4 / A100 / 3090
+        if vram_gb >= 12.0:
+            return 64   # Colab free T4 (15GB)
+        if vram_gb >= 6.0:
+            return 32   # RTX 3050 8GB / 3060
+        return 16       # RTX 3050 4GB
+    if device == "mps":
+        return 32       # Apple Silicon unified memory
+    return 16           # CPU fallback
+
+
 class HuggingFaceBGEM3Encoder:
-    """Production FP16 `BAAI/bge-m3` encoder for Google Colab NVIDIA L4 / CUDA / MPS."""
+    """Adaptive FP16 `BAAI/bge-m3` encoder for Colab T4/L4, local RTX 3050, or Mac MPS."""
 
     def __init__(
         self,
         model_name_or_path: str = "BAAI/bge-m3",
-        batch_size: int = 128,
+        batch_size: Optional[int] = None,
         max_length: int = 512,
         device: Optional[str] = None,
         use_fp16: bool = True,
@@ -169,7 +187,7 @@ class HuggingFaceBGEM3Encoder:
             else:
                 device = "cpu"
         self.device = device
-        self.batch_size = int(batch_size)
+        self.batch_size = int(batch_size) if batch_size is not None else detect_optimal_batch_size(device)
         self.max_length = int(max_length)
         self.use_fp16 = bool(use_fp16 and device in {"cuda", "mps"})
 
@@ -291,9 +309,9 @@ def encode_with_firm_checkpoints(
         if len(k_indices) > 0:
             kam_embs[k_indices] = k_vec
 
-        # Atomic save (`tmp -> os.replace`) so Google Drive abrupt disconnects never leave corrupt files
+        # Atomic save (`tmp -> os.replace`) without slow zlib compression on float16 arrays
         tmp_file = ckpt_path / f".tmp_chunk_{chunk_id:04d}.npz"
-        np.savez_compressed(
+        np.savez(
             tmp_file,
             m_indices=m_indices,
             m_emb=m_vec.astype(np.float16),
@@ -318,6 +336,42 @@ def encode_with_firm_checkpoints(
         "total_chunks": n_chunks,
         "resumed_chunks": resumed_chunks,
         "computed_chunks": computed_chunks,
+    }
+    return mda_embs, kam_embs, stats
+
+
+def load_precomputed_raw_embeddings(
+    raw_dir: Union[str, Path],
+    expected_n_mda: int,
+    expected_n_kam: int,
+) -> Tuple[np.ndarray, np.ndarray, Dict[str, object]]:
+    """Load precomputed FP16/FP32 raw BGE-M3 embeddings (`raw_mda_embs.npy`, `raw_kam_embs.npy`)."""
+    rdir = Path(raw_dir)
+    mda_path = rdir / "raw_mda_embs.npy"
+    kam_path = rdir / "raw_kam_embs.npy"
+    if not mda_path.exists() or not kam_path.exists():
+        raise FileNotFoundError(
+            f"Precomputed raw embeddings not found in {rdir} "
+            f"(expected raw_mda_embs.npy and raw_kam_embs.npy)."
+        )
+
+    mda_embs = np.load(mda_path).astype(np.float32, copy=False)
+    kam_embs = np.load(kam_path).astype(np.float32, copy=False)
+
+    if mda_embs.shape != (expected_n_mda, BGE_M3_DIM):
+        raise ValueError(
+            f"raw_mda_embs.npy shape mismatch: got {mda_embs.shape}, expected {(expected_n_mda, BGE_M3_DIM)}"
+        )
+    if kam_embs.shape != (expected_n_kam, BGE_M3_DIM):
+        raise ValueError(
+            f"raw_kam_embs.npy shape mismatch: got {kam_embs.shape}, expected {(expected_n_kam, BGE_M3_DIM)}"
+        )
+
+    stats = {
+        "source": "precomputed_raw_npy",
+        "raw_dir": str(rdir),
+        "n_mda": int(expected_n_mda),
+        "n_kam": int(expected_n_kam),
     }
     return mda_embs, kam_embs, stats
 
@@ -472,30 +526,36 @@ def decouple_kam_nonnegative_cone(
 
     zero_vec = np.zeros((dim,), dtype=np.float64)
 
+    def _accum(d: dict, key: object, vec: np.ndarray) -> None:
+        if key in d:
+            d[key] += vec
+        else:
+            d[key] = vec.copy()
+
     for i in range(n_items):
         v = embs64[i]
         stk, yr, a, c, tau = stks[i], int(years[i]), firms[i], inds[i], int(topics[i])
         own_by_stk_yr_tau.setdefault((stk, yr, tau), []).append(i)
 
-        sum_yr[yr] = sum_yr.get(yr, zero_vec) + v
+        _accum(sum_yr, yr, v)
         cnt_yr[yr] = cnt_yr.get(yr, 0) + 1
 
-        sum_yr_tau[(yr, tau)] = sum_yr_tau.get((yr, tau), zero_vec) + v
+        _accum(sum_yr_tau, (yr, tau), v)
         cnt_yr_tau[(yr, tau)] = cnt_yr_tau.get((yr, tau), 0) + 1
 
-        sum_yr_c_tau[(yr, c, tau)] = sum_yr_c_tau.get((yr, c, tau), zero_vec) + v
+        _accum(sum_yr_c_tau, (yr, c, tau), v)
         cnt_yr_c_tau[(yr, c, tau)] = cnt_yr_c_tau.get((yr, c, tau), 0) + 1
 
-        sum_yr_a_tau[(yr, a, tau)] = sum_yr_a_tau.get((yr, a, tau), zero_vec) + v
+        _accum(sum_yr_a_tau, (yr, a, tau), v)
         cnt_yr_a_tau[(yr, a, tau)] = cnt_yr_a_tau.get((yr, a, tau), 0) + 1
 
-        sum_yr_ac_tau[(yr, a, c, tau)] = sum_yr_ac_tau.get((yr, a, c, tau), zero_vec) + v
+        _accum(sum_yr_ac_tau, (yr, a, c, tau), v)
         cnt_yr_ac_tau[(yr, a, c, tau)] = cnt_yr_ac_tau.get((yr, a, c, tau), 0) + 1
 
-        own_sum_stk_yr[(stk, yr)] = own_sum_stk_yr.get((stk, yr), zero_vec) + v
+        _accum(own_sum_stk_yr, (stk, yr), v)
         own_cnt_stk_yr[(stk, yr)] = own_cnt_stk_yr.get((stk, yr), 0) + 1
 
-        own_sum_stk_yr_tau[(stk, yr, tau)] = own_sum_stk_yr_tau.get((stk, yr, tau), zero_vec) + v
+        _accum(own_sum_stk_yr_tau, (stk, yr, tau), v)
         own_cnt_stk_yr_tau[(stk, yr, tau)] = own_cnt_stk_yr_tau.get((stk, yr, tau), 0) + 1
 
     for i in range(n_items):
@@ -625,13 +685,21 @@ def compute_c1_div_mk_panel(
     rho_peer_mean = np.full(len(df), np.nan, dtype=np.float64)
     spec_energy_mean = np.full(len(df), np.nan, dtype=np.float64)
 
-    for r_i, row in df.iterrows():
-        key = (str(row["Stkcd"]), int(row["Year"]))
-        is_disc = int(row.get("Is_Disclaimer", 0) or 0)
+    stks_arr = df["Stkcd"].astype(str).to_numpy()
+    years_arr = df["Year"].astype(int).to_numpy()
+    is_disc_arr = (
+        df["Is_Disclaimer"].fillna(0).astype(int).to_numpy()
+        if "Is_Disclaimer" in df.columns
+        else np.zeros(len(df), dtype=np.int64)
+    )
+
+    for r_i in range(len(df)):
+        yr = int(years_arr[r_i])
+        key = (stks_arr[r_i], yr)
         k_idx = kam_idx_by_key.get(key)
         m_pair = mda_by_key.get(key)
         # CSA 1504 Art. 6 & §2.2: Div_MK is defined on non-disclaimer observations legally disclosing KAM (`L_k >= 1`)
-        if is_disc == 1 or k_idx is None or len(k_idx) == 0 or m_pair is None:
+        if is_disc_arr[r_i] == 1 or k_idx is None or len(k_idx) == 0 or m_pair is None:
             continue
 
         w_m, E_m = m_pair  # [M_r], [M_r, D]
@@ -644,7 +712,7 @@ def compute_c1_div_mk_panel(
         rho_peer_mean[r_i] = float(np.mean(decoupled_loo["rho_peer"][k_idx]))
         spec_energy_mean[r_i] = float(np.mean(decoupled_loo["spec_energy"][k_idx]))
 
-        if int(row["Year"]) >= 2018:
+        if yr >= 2018:
             E_spec_lag = decoupled_lag["e_spec"][k_idx].astype(np.float64)
             sim_mat_lag = np.einsum("md,kd->mk", E_m, E_spec_lag)
             max_cov_lag = np.maximum(0.0, np.max(sim_mat_lag, axis=1))
@@ -763,14 +831,15 @@ def run_bge_m3_encode_and_decouple(
     embeddings_dir: Union[str, Path] = "data/embeddings",
     model_name_or_path: str = "BAAI/bge-m3",
     use_mock_encoder: bool = False,
-    batch_size: int = 128,
+    precomputed_raw_dir: Optional[Union[str, Path]] = None,
+    batch_size: Optional[int] = None,
     max_length: int = 512,
     checkpoint_every_firms: int = 1000,
     eb_m1: float = 5.0,
     eb_m2: float = 5.0,
     eb_eta: float = 0.6,
 ) -> Dict[str, object]:
-    """End-to-end offline BGE-M3 encoding, Empirical Bayes decoupling, and E1 + C1-1 dual export."""
+    """End-to-end offline BGE-M3 encoding (or loading precomputed raw vectors), EB decoupling & dual export."""
     proc_path = Path(processed_dir)
     emb_path = Path(embeddings_dir)
     ckpt_dir = emb_path / "checkpoints"
@@ -780,24 +849,30 @@ def run_bge_m3_encode_and_decouple(
     kam_items_df = pd.read_parquet(proc_path / "04_kam_items.parquet").reset_index(drop=True)
     crid_aux_df = pd.read_parquet(proc_path / "04_crid_train_aux_labels.parquet")
 
-    encoder_fn: Callable[[Sequence[str]], np.ndarray]
-    if use_mock_encoder:
-        encoder_fn = DeterministicMockBGEM3Encoder(dim=BGE_M3_DIM)
-    else:
-        encoder_fn = HuggingFaceBGEM3Encoder(
-            model_name_or_path=model_name_or_path,
-            batch_size=batch_size,
-            max_length=max_length,
+    # 1. Load precomputed raw embeddings (decoupled Colab -> local CPU mode) OR encode on-the-fly
+    if precomputed_raw_dir is not None:
+        mda_raw_embs, kam_raw_embs, ckpt_stats = load_precomputed_raw_embeddings(
+            raw_dir=precomputed_raw_dir,
+            expected_n_mda=len(mda_segments_df),
+            expected_n_kam=len(kam_items_df),
         )
-
-    # 1. Batch encode with per-1,000-firms Google Drive checkpointing
-    mda_raw_embs, kam_raw_embs, ckpt_stats = encode_with_firm_checkpoints(
-        mda_segments_df=mda_segments_df,
-        kam_items_df=kam_items_df,
-        checkpoint_dir=ckpt_dir,
-        encoder_fn=encoder_fn,
-        checkpoint_every_firms=checkpoint_every_firms,
-    )
+    else:
+        encoder_fn: Callable[[Sequence[str]], np.ndarray]
+        if use_mock_encoder:
+            encoder_fn = DeterministicMockBGEM3Encoder(dim=BGE_M3_DIM)
+        else:
+            encoder_fn = HuggingFaceBGEM3Encoder(
+                model_name_or_path=model_name_or_path,
+                batch_size=batch_size,
+                max_length=max_length,
+            )
+        mda_raw_embs, kam_raw_embs, ckpt_stats = encode_with_firm_checkpoints(
+            mda_segments_df=mda_segments_df,
+            kam_items_df=kam_items_df,
+            checkpoint_dir=ckpt_dir,
+            encoder_fn=encoder_fn,
+            checkpoint_every_firms=checkpoint_every_firms,
+        )
 
     # 2. Train-Only (`2018-2021`) Global Mean Centering & Unit Normalization
     mu_train, mu_meta = fit_train_only_global_mean(
@@ -833,11 +908,17 @@ def run_bge_m3_encode_and_decouple(
     mda_mask = np.zeros((n_obs, MAX_MDA_SEGMENTS), dtype=np.bool_)
     mda_lengths = np.zeros((n_obs,), dtype=np.int64)
 
-    for row_i, seg_row in mda_segments_df.iterrows():
-        obs_i = key_to_obs_idx.get((str(seg_row["Stkcd"]), int(seg_row["Year"])))
-        s_pos = int(seg_row["seg_idx"])
+    mda_unit_fp16 = mda_unit_embs.astype(np.float16, copy=False)
+    for row_i, (stk, yr, s_pos) in enumerate(
+        zip(
+            mda_segments_df["Stkcd"].astype(str).to_numpy(),
+            mda_segments_df["Year"].astype(int).to_numpy(),
+            mda_segments_df["seg_idx"].astype(int).to_numpy(),
+        )
+    ):
+        obs_i = key_to_obs_idx.get((stk, int(yr)))
         if obs_i is not None and 0 <= s_pos < MAX_MDA_SEGMENTS:
-            e_mda_seq[obs_i, s_pos] = mda_unit_embs[row_i].astype(np.float16)
+            e_mda_seq[obs_i, s_pos] = mda_unit_fp16[row_i]
             mda_mask[obs_i, s_pos] = True
             if s_pos + 1 > mda_lengths[obs_i]:
                 mda_lengths[obs_i] = s_pos + 1
@@ -849,17 +930,27 @@ def run_bge_m3_encode_and_decouple(
     rho_self_seq = np.zeros((n_obs, MAX_KAM_ITEMS), dtype=np.float32)
     rho_peer_seq = np.zeros((n_obs, MAX_KAM_ITEMS), dtype=np.float32)
 
-    for row_i, kam_row in kam_items_df.iterrows():
-        obs_i = key_to_obs_idx.get((str(kam_row["Stkcd"]), int(kam_row["Year"])))
-        k_pos = int(kam_row["kam_idx"])
-        if obs_i is not None and 0 <= k_pos < MAX_KAM_ITEMS:
-            e_kam_spec_seq[obs_i, k_pos] = decoupled_lag["e_spec"][row_i].astype(np.float16)
-            kam_mask[obs_i, k_pos] = True
-            kam_topic_ids[obs_i, k_pos] = int(kam_row["topic_id"])
-            rho_self_seq[obs_i, k_pos] = decoupled_lag["rho_self"][row_i]
-            rho_peer_seq[obs_i, k_pos] = decoupled_lag["rho_peer"][row_i]
-            if k_pos + 1 > kam_lengths[obs_i]:
-                kam_lengths[obs_i] = k_pos + 1
+    kam_spec_fp16 = decoupled_lag["e_spec"].astype(np.float16, copy=False)
+    kam_rho_self = decoupled_lag["rho_self"]
+    kam_rho_peer = decoupled_lag["rho_peer"]
+    if len(kam_items_df) > 0:
+        for row_i, (stk, yr, k_pos, t_id) in enumerate(
+            zip(
+                kam_items_df["Stkcd"].astype(str).to_numpy(),
+                kam_items_df["Year"].astype(int).to_numpy(),
+                kam_items_df["kam_idx"].astype(int).to_numpy(),
+                kam_items_df["topic_id"].astype(int).to_numpy(),
+            )
+        ):
+            obs_i = key_to_obs_idx.get((stk, int(yr)))
+            if obs_i is not None and 0 <= k_pos < MAX_KAM_ITEMS:
+                e_kam_spec_seq[obs_i, k_pos] = kam_spec_fp16[row_i]
+                kam_mask[obs_i, k_pos] = True
+                kam_topic_ids[obs_i, k_pos] = int(t_id)
+                rho_self_seq[obs_i, k_pos] = kam_rho_self[row_i]
+                rho_peer_seq[obs_i, k_pos] = kam_rho_peer[row_i]
+                if k_pos + 1 > kam_lengths[obs_i]:
+                    kam_lengths[obs_i] = k_pos + 1
 
     # Compute item-averaged `(rho_self_mean, rho_peer_mean)` for E1 `z^{mis}` (`0` when `L_k == 0`)
     denom_lk = np.maximum(kam_lengths.astype(np.float32), 1.0)
