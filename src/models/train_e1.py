@@ -1,0 +1,552 @@
+"""Training & evaluation CLI entrypoint for Track E (`E1: DeBoil-EDL`).
+
+Features:
+- Strict Out-of-Time temporal split (2018-2021 Train / 2022 Val / 2023-2024 Test).
+- Physical removal of the train-only CRID 6-class auxiliary head (`strip_aux_head()`)
+  before Val/Test evaluation and inference.
+- `--device auto|mps|cuda|cpu`, `--amp` (`fp16` on CUDA / `bf16` fallback), `--seed`,
+  `--ablation`, `--run-baselines`, `--smoke-test`, `--use-refit-2024-labels`.
+- Exports CSV / JSON / Markdown metrics tables to `results/tables/`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import random
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+
+# Ensure repository root is on sys.path when invoked as `python src/models/train_e1.py`
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from src.evaluation.metrics import (
+    compute_all_metrics,
+    export_results_table,
+    find_best_f1_threshold,
+    triage_quadrant_summary,
+)
+from src.models.baselines import (
+    LightGBMBaseline,
+    LogisticBaseline,
+    XGBoostBaseline,
+    pool_text_features_np,
+)
+from src.models.data_loader import (
+    E1Dataset,
+    get_partition_indices,
+    get_target_array,
+    load_shared_bundle,
+    verify_data_contract,
+)
+try:
+    import torch
+    from torch.utils.data import DataLoader
+    from src.models.deboil_edl import ABLATION_CHOICES, DeBoilEDL, DeBoilEDLConfig, DeBoilEDLLoss
+    _HAS_TORCH = True
+except ImportError:  # pragma: no cover
+    torch = None  # type: ignore[assignment]
+    DataLoader = None  # type: ignore[assignment]
+    DeBoilEDL = None  # type: ignore[assignment]
+    DeBoilEDLConfig = None  # type: ignore[assignment]
+    DeBoilEDLLoss = None  # type: ignore[assignment]
+    ABLATION_CHOICES = (
+        "full",
+        "wo_null_sink",
+        "wo_symmetric_yager",
+        "wo_directional_conflict_gate",
+        "wo_crid_aux_head",
+        "text_only",
+        "tabular_only",
+        "wo_self_decouple",
+        "wo_peer_decouple",
+        "wo_eb_shrinkage",
+        "wo_mean_centering",
+    )
+    _HAS_TORCH = False
+
+
+def set_seed(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    if _HAS_TORCH:
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
+
+
+def resolve_device(device_arg: str) -> "torch.device":
+    if device_arg == "auto":
+        if torch.cuda.is_available():
+            return torch.device("cuda")
+        if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            return torch.device("mps")
+        return torch.device("cpu")
+    return torch.device(device_arg)
+
+
+def _get_autocast_context(device: "torch.device", use_amp: bool):
+    if not use_amp:
+        return torch.amp.autocast(device_type="cpu", enabled=False)
+    if device.type == "cuda":
+        return torch.amp.autocast(device_type="cuda", dtype=torch.float16, enabled=True)
+    if device.type == "mps":
+        # Safe fp16 autocast on Apple Silicon MPS
+        return torch.amp.autocast(device_type="mps", dtype=torch.float16, enabled=True)
+    return torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16, enabled=True)
+
+
+def _memory_stats_mb(device: "torch.device") -> float:
+    if device.type == "cuda":
+        return float(torch.cuda.max_memory_allocated() / (1024 ** 2))
+    if device.type == "mps" and hasattr(torch.mps, "current_allocated_memory"):
+        return float(torch.mps.current_allocated_memory() / (1024 ** 2))
+    return 0.0
+
+
+def _no_grad_if_torch(fn):
+    return torch.no_grad()(fn) if _HAS_TORCH else fn
+
+
+@_no_grad_if_torch
+def predict_model(
+    model: DeBoilEDL,
+    loader: "DataLoader",
+    device: "torch.device",
+    use_amp: bool,
+) -> Dict[str, np.ndarray]:
+    """Run inference on Val/Test using an eval-mode copy with aux head stripped."""
+    model.eval()
+    probs, us, ks, c_vecs = [], [], [], []
+    ys = []
+    for batch in loader:
+        e_mda = batch["e_mda"].to(device, non_blocking=True)
+        mda_mask = batch["mda_mask"].to(device, non_blocking=True)
+        e_kam_spec = batch["e_kam_spec"].to(device, non_blocking=True)
+        kam_mask = batch["kam_mask"].to(device, non_blocking=True)
+        rho_self_mean = batch["rho_self_mean"].to(device, non_blocking=True)
+        rho_peer_mean = batch["rho_peer_mean"].to(device, non_blocking=True)
+        x_fin = batch["x_fin"].to(device, non_blocking=True)
+        x_gov = batch["x_gov"].to(device, non_blocking=True)
+
+        with _get_autocast_context(device, use_amp):
+            out = model(
+                e_mda=e_mda.float() if not use_amp else e_mda,
+                mda_mask=mda_mask,
+                e_kam_spec=e_kam_spec.float() if not use_amp else e_kam_spec,
+                kam_mask=kam_mask,
+                rho_self_mean=rho_self_mean,
+                rho_peer_mean=rho_peer_mean,
+                x_fin=x_fin,
+                x_gov=x_gov,
+                return_aux=False,
+            )
+
+        probs.append(out["prob"].detach().cpu().numpy())  # type: ignore[union-attr]
+        us.append(out["u_fused"].detach().cpu().numpy())  # type: ignore[union-attr]
+        ks.append(out["k_total"].detach().cpu().numpy())  # type: ignore[union-attr]
+        c_vecs.append(out["conflict_vec"].detach().cpu().numpy())  # type: ignore[union-attr]
+        ys.append(batch["y"].numpy())
+
+    return {
+        "y_true": np.concatenate(ys, axis=0),
+        "prob": np.concatenate(probs, axis=0),
+        "u_fused": np.concatenate(us, axis=0),
+        "k_total": np.concatenate(ks, axis=0),
+        "conflict_vec": np.concatenate(c_vecs, axis=0),
+    }
+
+
+def run_tabular_baselines(
+    bundle: Dict[str, Any],
+    part_idx: Dict[str, np.ndarray],
+    seed: int,
+    use_refit_2024_labels: bool = False,
+) -> List[Dict[str, Any]]:
+    x_all = np.concatenate(
+        [np.asarray(bundle["x_fin"], dtype=np.float32), np.asarray(bundle["x_gov"], dtype=np.float32)],
+        axis=1,
+    )
+    y_tr = get_target_array(bundle, "train", use_refit_2024_labels=use_refit_2024_labels)
+    y_va = get_target_array(bundle, "val")
+    y_te = get_target_array(bundle, "test")
+
+    x_tr, yt_tr = x_all[part_idx["train"]], y_tr[part_idx["train"]]
+    x_va, yt_va = x_all[part_idx["val"]], y_va[part_idx["val"]]
+    x_te, yt_te = x_all[part_idx["test"]], y_te[part_idx["test"]]
+
+    results: List[Dict[str, Any]] = []
+
+    # 1. Logistic Regression (always available via SciPy fallback)
+    t0 = time.perf_counter()
+    lr_clf = LogisticBaseline(seed=seed).fit(x_tr, yt_tr)
+    p_va = lr_clf.predict_proba(x_va)
+    p_te = lr_clf.predict_proba(x_te)
+    th = find_best_f1_threshold(yt_va, p_va)
+    elapsed = time.perf_counter() - t0
+    m_te = compute_all_metrics(yt_te, p_te, threshold=th)
+    results.append({"model": "Logistic", "ablation": "tabular_38d", "seed": seed, "split": "test", "elapsed_s": elapsed, **m_te})
+
+    # 2. XGBoost (optional)
+    try:
+        t0 = time.perf_counter()
+        xgb_clf = XGBoostBaseline(seed=seed).fit(x_tr, yt_tr, x_val=x_va, y_val=yt_va)
+        p_va = xgb_clf.predict_proba(x_va)
+        p_te = xgb_clf.predict_proba(x_te)
+        th = find_best_f1_threshold(yt_va, p_va)
+        elapsed = time.perf_counter() - t0
+        m_te = compute_all_metrics(yt_te, p_te, threshold=th)
+        results.append({"model": "XGBoost", "ablation": "tabular_38d", "seed": seed, "split": "test", "elapsed_s": elapsed, **m_te})
+    except ImportError:
+        print("[SKIP] xgboost not installed; skipping XGBoost baseline.")
+
+    # 3. LightGBM (optional)
+    try:
+        t0 = time.perf_counter()
+        lgb_clf = LightGBMBaseline(seed=seed).fit(x_tr, yt_tr, x_val=x_va, y_val=yt_va)
+        p_va = lgb_clf.predict_proba(x_va)
+        p_te = lgb_clf.predict_proba(x_te)
+        th = find_best_f1_threshold(yt_va, p_va)
+        elapsed = time.perf_counter() - t0
+        m_te = compute_all_metrics(yt_te, p_te, threshold=th)
+        results.append({"model": "LightGBM", "ablation": "tabular_38d", "seed": seed, "split": "test", "elapsed_s": elapsed, **m_te})
+    except ImportError:
+        print("[SKIP] lightgbm not installed; skipping LightGBM baseline.")
+
+    # 4. Text-Only Logistic on pooled BGE-M3 embeddings (optional fast diagnostic)
+    if _HAS_TORCH:
+        from src.models.baselines import TextOnlyMLPBaseline
+
+        t0 = time.perf_counter()
+        x_txt = pool_text_features_np(
+            np.asarray(bundle["e_mda"]),
+            np.asarray(bundle["mda_mask"]),
+            np.asarray(bundle["e_kam_spec"]),
+            np.asarray(bundle["kam_mask"]),
+            np.asarray(bundle["rho_self_mean"]),
+            np.asarray(bundle["rho_peer_mean"]),
+        )
+        set_seed(seed)
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        mlp = TextOnlyMLPBaseline(in_dim=x_txt.shape[1]).to(device)
+        opt = torch.optim.AdamW(mlp.parameters(), lr=1e-3, weight_decay=1e-2)
+        n_pos = max(float(yt_tr.sum()), 1.0)
+        pw = torch.tensor([(len(yt_tr) - n_pos) / n_pos], device=device)
+        crit = torch.nn.BCEWithLogitsLoss(pos_weight=pw)
+        xt_tr = torch.from_numpy(x_txt[part_idx["train"]])
+        yt_tr_t = torch.from_numpy(yt_tr)
+        xt_va = torch.from_numpy(x_txt[part_idx["val"]]).to(device)
+        xt_te = torch.from_numpy(x_txt[part_idx["test"]]).to(device)
+        mlp.train()
+        for _ in range(5):
+            perm = torch.randperm(len(xt_tr))
+            for s in range(0, len(xt_tr), 256):
+                bi = perm[s : s + 256]
+                opt.zero_grad()
+                loss = crit(mlp(xt_tr[bi].to(device)), yt_tr_t[bi].to(device))
+                loss.backward()
+                opt.step()
+        mlp.eval()
+        with torch.no_grad():
+            p_va = torch.sigmoid(mlp(xt_va)).cpu().numpy()
+            p_te = torch.sigmoid(mlp(xt_te)).cpu().numpy()
+        th = find_best_f1_threshold(yt_va, p_va)
+        elapsed = time.perf_counter() - t0
+        m_te = compute_all_metrics(yt_te, p_te, threshold=th)
+        results.append({"model": "TextOnlyMLP", "ablation": "text_pooled_2050d", "seed": seed, "split": "test", "elapsed_s": elapsed, **m_te})
+
+    return results
+
+
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Train & evaluate E1 DeBoil-EDL.")
+    p.add_argument("--data-path", type=str, default="data/embeddings/shared_bge_m3_2017_2024.pt")
+    p.add_argument("--device", type=str, default="auto", choices=["auto", "mps", "cuda", "cpu"])
+    p.add_argument("--amp", action="store_true", help="Enable mixed precision (fp16 CUDA/MPS, bf16 CPU).")
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--epochs", type=int, default=25)
+    p.add_argument("--batch-size", type=int, default=128)
+    p.add_argument("--lr", type=float, default=1e-3)
+    p.add_argument("--weight-decay", type=float, default=1e-2)
+    p.add_argument("--dropout", type=float, default=0.2)
+    p.add_argument("--kl-lambda", type=float, default=0.05)
+    p.add_argument("--aux-gamma", type=float, default=0.2)
+    p.add_argument("--patience", type=int, default=6)
+    p.add_argument("--ablation", type=str, default="full", choices=list(ABLATION_CHOICES))
+    p.add_argument("--use-refit-2024-labels", action="store_true")
+    p.add_argument("--run-baselines", action="store_true")
+    p.add_argument("--smoke-test", action="store_true", help="Run fast 2-epoch smoke test on a subset.")
+    p.add_argument("--out-dir", type=str, default="results/tables")
+    p.add_argument("--save-ckpt", type=str, default="")
+    p.add_argument("--num-workers", type=int, default=0)
+    return p.parse_args(argv)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = parse_args(argv)
+    set_seed(args.seed)
+
+    print(f"[INFO] Loading bundle: {args.data_path}")
+    bundle = load_shared_bundle(args.data_path)
+    contract = verify_data_contract(bundle)
+    print(f"[INFO] Contract verified: {json.dumps(contract, ensure_ascii=False)}")
+
+    part_idx = get_partition_indices(bundle)
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rows: List[Dict[str, Any]] = []
+
+    if args.run_baselines:
+        rows.extend(
+            run_tabular_baselines(
+                bundle, part_idx, seed=args.seed, use_refit_2024_labels=args.use_refit_2024_labels
+            )
+        )
+
+    if not _HAS_TORCH:
+        print("[WARN] PyTorch not installed in this Python environment; skipping neural training.")
+        if rows:
+            tag = f"e1_baselines_seed{args.seed}"
+            export_results_table(
+                rows,
+                out_csv=out_dir / f"{tag}.csv",
+                out_json=out_dir / f"{tag}.json",
+                out_md=out_dir / f"{tag}.md",
+            )
+            print(f"[INFO] Exported baseline results to {out_dir / tag}.csv")
+        return 0
+
+    device = resolve_device(args.device)
+    print(f"[INFO] Using device={device}, amp={args.amp}, ablation={args.ablation}, seed={args.seed}")
+
+    tr_idx = part_idx["train"]
+    va_idx = part_idx["val"]
+    te_idx = part_idx["test"]
+    if args.smoke_test:
+        rng = np.random.RandomState(args.seed)
+        tr_idx = np.sort(rng.choice(tr_idx, size=min(1024, len(tr_idx)), replace=False))
+        va_idx = np.sort(rng.choice(va_idx, size=min(512, len(va_idx)), replace=False))
+        te_idx = np.sort(rng.choice(te_idx, size=min(512, len(te_idx)), replace=False))
+        args.epochs = min(args.epochs, 2)
+
+    y_tr_all = get_target_array(bundle, "train", use_refit_2024_labels=args.use_refit_2024_labels)
+    y_va_all = get_target_array(bundle, "val")
+    y_te_all = get_target_array(bundle, "test")
+
+    ds_train = E1Dataset(bundle, tr_idx, y_tr_all, include_aux=True)
+    ds_val = E1Dataset(bundle, va_idx, y_va_all, include_aux=False)
+    ds_test = E1Dataset(bundle, te_idx, y_te_all, include_aux=False)
+
+    dl_train = DataLoader(
+        ds_train,
+        batch_size=args.batch_size,
+        shuffle=True,
+        num_workers=args.num_workers,
+        pin_memory=(device.type == "cuda"),
+    )
+    dl_val = DataLoader(
+        ds_val,
+        batch_size=args.batch_size * 2,
+        shuffle=False,
+        num_workers=args.num_workers,
+        pin_memory=(device.type == "cuda"),
+    )
+    dl_test = DataLoader(
+        ds_test,
+        batch_size=args.batch_size * 2,
+        shuffle=False,
+        num_workers=args.num_workers,
+        pin_memory=(device.type == "cuda"),
+    )
+
+    cfg = DeBoilEDLConfig(ablation=args.ablation, dropout=args.dropout)
+    model = DeBoilEDL(cfg).to(device)
+    n_params = model.count_parameters(trainable_only=True)
+    print(f"[INFO] DeBoil-EDL trainable parameters: {n_params:,} (has_aux_head={model.has_aux_head})")
+
+    n_pos_tr = max(float(y_tr_all[tr_idx].sum()), 1.0)
+    n_neg_tr = max(float(len(tr_idx)) - n_pos_tr, 1.0)
+    pos_weight = n_neg_tr / n_pos_tr
+    criterion = DeBoilEDLLoss(
+        pos_weight=pos_weight,
+        kl_lambda=args.kl_lambda,
+        kl_anneal_epochs=max(1, min(10, args.epochs)),
+        aux_gamma=args.aux_gamma if cfg.use_crid_aux_head else 0.0,
+    )
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, args.epochs))
+    scaler = torch.amp.GradScaler("cuda", enabled=(args.amp and device.type == "cuda"))
+
+    best_val_pr_auc = -1.0
+    best_state: Optional[Dict[str, Any]] = None
+    best_threshold = 0.5
+    bad_epochs = 0
+    epoch_times: List[float] = []
+
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats()
+
+    for epoch in range(1, args.epochs + 1):
+        t0 = time.perf_counter()
+        model.train()
+        running_loss = 0.0
+        n_batches = 0
+
+        for batch in dl_train:
+            e_mda = batch["e_mda"].to(device, non_blocking=True)
+            mda_mask = batch["mda_mask"].to(device, non_blocking=True)
+            e_kam_spec = batch["e_kam_spec"].to(device, non_blocking=True)
+            kam_mask = batch["kam_mask"].to(device, non_blocking=True)
+            rho_self_mean = batch["rho_self_mean"].to(device, non_blocking=True)
+            rho_peer_mean = batch["rho_peer_mean"].to(device, non_blocking=True)
+            x_fin = batch["x_fin"].to(device, non_blocking=True)
+            x_gov = batch["x_gov"].to(device, non_blocking=True)
+            y = batch["y"].to(device, non_blocking=True)
+            y_inq_aux = batch["y_inq_aux"].to(device, non_blocking=True)
+            inq_aux_mask = batch["inq_aux_mask"].to(device, non_blocking=True)
+
+            optimizer.zero_grad(set_to_none=True)
+            with _get_autocast_context(device, args.amp):
+                out = model(
+                    e_mda=e_mda.float() if not args.amp else e_mda,
+                    mda_mask=mda_mask,
+                    e_kam_spec=e_kam_spec.float() if not args.amp else e_kam_spec,
+                    kam_mask=kam_mask,
+                    rho_self_mean=rho_self_mean,
+                    rho_peer_mean=rho_peer_mean,
+                    x_fin=x_fin,
+                    x_gov=x_gov,
+                    return_aux=True,
+                )
+                losses = criterion(
+                    out,
+                    y_true=y,
+                    epoch=epoch,
+                    y_inq_aux=y_inq_aux,
+                    inq_aux_mask=inq_aux_mask,
+                )
+                loss = losses["total"]
+
+            if scaler.is_enabled():
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                optimizer.step()
+
+            running_loss += float(loss.detach().cpu().item())
+            n_batches += 1
+
+        scheduler.step()
+        ep_time = time.perf_counter() - t0
+        epoch_times.append(ep_time)
+
+        val_pred = predict_model(model, dl_val, device=device, use_amp=args.amp)
+        val_th = find_best_f1_threshold(val_pred["y_true"], val_pred["prob"])
+        val_m = compute_all_metrics(val_pred["y_true"], val_pred["prob"], threshold=val_th)
+        avg_loss = running_loss / max(1, n_batches)
+
+        print(
+            f"[Epoch {epoch:02d}/{args.epochs:02d}] loss={avg_loss:.4f} | "
+            f"val_PR-AUC={val_m['pr_auc']:.4f} val_AUROC={val_m['auroc']:.4f} "
+            f"val_ECE={val_m['ece']:.4f} | time={ep_time:.2f}s | mem={_memory_stats_mb(device):.1f}MB"
+        )
+
+        if val_m["pr_auc"] > best_val_pr_auc:
+            best_val_pr_auc = val_m["pr_auc"]
+            best_threshold = val_th
+            best_state = copy.deepcopy(model.state_dict())
+            bad_epochs = 0
+        else:
+            bad_epochs += 1
+            if bad_epochs >= args.patience and not args.smoke_test:
+                print(f"[INFO] Early stopping triggered at epoch {epoch}.")
+                break
+
+    if best_state is not None:
+        model.load_state_dict(best_state)
+
+    # Physically strip train-only CRID auxiliary head BEFORE final Val/Test inference
+    model.strip_aux_head()
+    assert not model.has_aux_head, "Aux head must be physically removed before inference!"
+
+    val_pred = predict_model(model, dl_val, device=device, use_amp=args.amp)
+    val_metrics = compute_all_metrics(val_pred["y_true"], val_pred["prob"], threshold=best_threshold)
+
+    test_pred = predict_model(model, dl_test, device=device, use_amp=args.amp)
+    test_metrics = compute_all_metrics(test_pred["y_true"], test_pred["prob"], threshold=best_threshold)
+    triage = triage_quadrant_summary(
+        test_pred["y_true"],
+        test_pred["u_fused"],
+        np.abs(test_pred["conflict_vec"]).sum(axis=1),
+    )
+
+    if args.save_ckpt:
+        ckpt_path = Path(args.save_ckpt)
+        ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {
+                "config": cfg.__dict__,
+                "state_dict": model.state_dict(),
+                "threshold": best_threshold,
+                "seed": args.seed,
+            },
+            ckpt_path,
+        )
+
+    mean_ep_s = float(np.mean(epoch_times)) if epoch_times else 0.0
+    rows.append(
+        {
+            "model": "DeBoil-EDL",
+            "ablation": args.ablation,
+            "seed": args.seed,
+            "split": "val",
+            "params": n_params,
+            "elapsed_s": mean_ep_s,
+            **val_metrics,
+        }
+    )
+    rows.append(
+        {
+            "model": "DeBoil-EDL",
+            "ablation": args.ablation,
+            "seed": args.seed,
+            "split": "test",
+            "params": n_params,
+            "elapsed_s": mean_ep_s,
+            **test_metrics,
+        }
+    )
+
+    tag = f"e1_{args.ablation}_seed{args.seed}" + ("_smoke" if args.smoke_test else "")
+    export_results_table(
+        rows,
+        out_csv=out_dir / f"{tag}.csv",
+        out_json=out_dir / f"{tag}.json",
+        out_md=out_dir / f"{tag}.md",
+    )
+    triage_path = out_dir / f"{tag}_triage.json"
+    triage_path.write_text(json.dumps(triage, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    print(f"[DONE] Saved metrics -> {out_dir / tag}.csv")
+    print(f"[TEST] PR-AUC={test_metrics['pr_auc']:.4f} | AUROC={test_metrics['auroc']:.4f} | "
+          f"R@5%={test_metrics['recall_at_5pct']:.4f} | R@10%={test_metrics['recall_at_10pct']:.4f} | "
+          f"P@100={test_metrics['precision_at_100']:.4f} | NDCG@100={test_metrics['ndcg_at_100']:.4f} | "
+          f"F1={test_metrics['f1']:.4f} | G-Mean={test_metrics['g_mean']:.4f} | "
+          f"ECE={test_metrics['ece']:.4f} | CS@10:1={test_metrics['cost_saving_10_1']:.2f}%")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

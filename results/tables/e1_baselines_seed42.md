@@ -1,0 +1,3 @@
+| model | ablation | seed | split | elapsed_s | n_samples | n_positives | pos_rate | pr_auc | auroc | recall_at_5pct | recall_at_10pct | recall_at_20pct | precision_at_100 | ndcg_at_100 | f1 | g_mean | sensitivity | specificity | threshold | ece | cost_saving_5_1 | cost_saving_10_1 | cost_saving_20_1 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Logistic | tabular_38d | 42 | test | 0.0234 | 10421.0000 | 851.0000 | 0.0817 | 0.1975 | 0.7174 | 0.1739 | 0.2785 | 0.4477 | 0.3900 | 0.3644 | 0.2601 | 0.5730 | 0.3807 | 0.8625 | 0.5899 | 0.3341 | 19.0300 | 19.3834 | 19.5913 |
