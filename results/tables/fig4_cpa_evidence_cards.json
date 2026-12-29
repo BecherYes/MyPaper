@@ -1,0 +1,245 @@
+[
+  {
+    "rank": 1,
+    "stkcd": "002291",
+    "year": 2023,
+    "p_hat": 0.387489914894104,
+    "u_fused": 0.4530719816684723,
+    "conflict_vec": [
+      0.06965348869562149,
+      0.07713256776332855,
+      0.08820487558841705
+    ],
+    "conflict_l1": 0.2349909320473671,
+    "a_null_mean": 0.6506351828575134,
+    "mean_kam_boilerplate": 0.9542950590451559,
+    "n_valid_mda_segs": 32,
+    "n_valid_kams": 3,
+    "top_unaddressed_mda_segments": [
+      {
+        "seg_idx": 19,
+        "a_null_escape": 0.7334712147712708
+      },
+      {
+        "seg_idx": 18,
+        "a_null_escape": 0.7236844301223755
+      },
+      {
+        "seg_idx": 3,
+        "a_null_escape": 0.7217675447463989
+      }
+    ],
+    "kam_boilerplate_breakdown": [
+      {
+        "kam_idx": 0,
+        "rho_self": 0.9619337916374207,
+        "rho_peer": 0.004037912935018539,
+        "boilerplate_total": 0.9659717082977295,
+        "spec_energy": 0.034028295427560806,
+        "kam_title": "营业收入的确认",
+        "excerpt": "【事项】营业收入的确认 【描述】2023年度，遥望科技公司合并财务报表营业收入主要来源于互联网广告及社交电商业务和鞋履业务的销售。由于收入是影响业绩的关键指标之一，因此，将营业收入的确认确定为关键审计事项。 【审计应对】我们对于营业收入确认所实施的重要审计程序包括：\r (1)了解、评价并测试销售与收款管理的关键内部控制设计和运行的有效性；\r (2)通过抽样检查销售合同及与管理层访谈，针对不同业务模..."
+      },
+      {
+        "kam_idx": 1,
+        "rho_self": 0.9564964771270752,
+        "rho_peer": 0.0017022034153342247,
+        "boilerplate_total": 0.9581986665725708,
+        "spec_energy": 0.041801318526268005,
+        "kam_title": "商誉减值事项",
+        "excerpt": "【事项】商誉减值事项 【描述】截至2023年12月31日，商誉账面原值185,506.54万元，商誉减值54,546.38万元，账面价值130,960.15万元，商誉账面价值占资产总额19.25%。遥望科技公司管理层在确定资产组的可收回金额时作出了重大判断，可收回金额计算中采用的关键假设包括：增长率、毛利率、折现率等。由于商誉金额重大，且涉及管理层重大判断，因此我们将商誉减值事项作为关键审计事项。..."
+      },
+      {
+        "kam_idx": 2,
+        "rho_self": 0.9354427456855774,
+        "rho_peer": 0.0032720433082431555,
+        "boilerplate_total": 0.9387148022651672,
+        "spec_energy": 0.06128521263599396,
+        "kam_title": "存货的存在及跌价准备的计提事项",
+        "excerpt": "【事项】存货的存在及跌价准备的计提事项 【描述】截至2023年12月31日，存货余额为57,242.47万元，存货跌价准备余额为6,667.34万元，账面价值50,575.14万元，存货账面价值占资产总计的7.44%。由于遥望科技公司会计期末存货账面价值较大，且管理层在估计存货可变现净值中需要做出重大估计和假设，因此我们将存货的存在性及跌价准备的计提作为关键审计事项。 【审计应对】我们对于存货的存..."
+      }
+    ],
+    "csa_review_prompts": [
+      "[CSA 1504 §11-13] High MD&A-to-KAM Null-Sink escape rate: verify whether management-disclosed operational/impairment risks were substantively addressed in audit workpapers rather than omitted from Key Audit Matters.",
+      "[CSA 1504 §A34-A40] Elevated KAM boilerplate ratio (self-rollover / peer-template): request entity-specific substantive testing evidence and sample-level audit trail.",
+      "[CSA 1521 & CSA 1101] Governance/Opinion vs. Risk Conflict: clean opinion issued despite high financial or narrative red flags; escalate to EQCR partner for professional skepticism review.",
+      "[CSA 1315] Narrative-Financial Divergence: cross-check MD&A risk disclosures against as-first-reported revenue-cashflow scissors, receivables, and goodwill.",
+      "[Epistemic Triage] High fused epistemic uncertainty (u_fused): route engagement to Senior CPA manual inspection instead of automated clearance."
+    ],
+    "clean_opinion": 1,
+    "subsequent_restatement": 1,
+    "test_index": 1545,
+    "view_evidence": {
+      "mis": {
+        "b1": 0.21125563979148865,
+        "u": 0.32884135842323303
+      },
+      "fin": {
+        "b1": 0.2681676149368286,
+        "u": 0.3643466532230377
+      },
+      "gov": {
+        "b1": 0.2873440086841583,
+        "u": 0.3846481442451477
+      }
+    }
+  },
+  {
+    "rank": 2,
+    "stkcd": "000820",
+    "year": 2024,
+    "p_hat": 0.3781440556049347,
+    "u_fused": 0.4557175636291504,
+    "conflict_vec": [
+      0.15724912285804749,
+      0.1075759157538414,
+      0.140134796500206
+    ],
+    "conflict_l1": 0.4049598351120949,
+    "a_null_mean": 0.5475488901138306,
+    "mean_kam_boilerplate": 0.6856667200724283,
+    "n_valid_mda_segs": 32,
+    "n_valid_kams": 3,
+    "top_unaddressed_mda_segments": [
+      {
+        "seg_idx": 17,
+        "a_null_escape": 0.6734940409660339
+      },
+      {
+        "seg_idx": 19,
+        "a_null_escape": 0.6457133293151855
+      },
+      {
+        "seg_idx": 12,
+        "a_null_escape": 0.6293376684188843
+      }
+    ],
+    "kam_boilerplate_breakdown": [
+      {
+        "kam_idx": 0,
+        "rho_self": 0.8306870460510254,
+        "rho_peer": 0.030678709968924522,
+        "boilerplate_total": 0.8613657355308533,
+        "spec_energy": 0.13863424956798553,
+        "kam_title": "商誉减值",
+        "excerpt": "【事项】商誉减值 【描述】截止2024年12月31日，神雾节能合并资产负债表中商誉账面价值12,800.62万元，占年末合并净资产的57.42%，系收购子公司武汉联合立本能源科技有限公司所形成。\r 神雾节能管理层在每年年度终了对企业合并形成的商誉进行减值测试，并根据减值测试的结果调整商誉的账面价值。由于商誉期末余额较大，且管理层在进行商誉减值测试时需要做出重大判断和假设，因此我们将商誉减值识别为关..."
+      },
+      {
+        "kam_idx": 1,
+        "rho_self": 0.0,
+        "rho_peer": 0.5819754600524902,
+        "boilerplate_total": 0.5819754600524902,
+        "spec_energy": 0.41802453994750977,
+        "kam_title": "应收账款减值",
+        "excerpt": "【事项】应收账款减值 【描述】截止2024年12月31日，神雾节能应收账款余额为28,871.88万元，坏账准备余额为13,997.42万元，账面价值为14,874.46万元，账面价值占资产总额的比例为39.80%。\r 由于神雾节能应收账款金额重大，管理层在确定应收账款预计可收回金额时需要运用重要会计估计和判断，应收账款的可收回性对于财务报表具有重大影响，因此我们将应收账款减值识别为关键审计事项。..."
+      },
+      {
+        "kam_idx": 2,
+        "rho_self": 0.567562997341156,
+        "rho_peer": 0.046095993369817734,
+        "boilerplate_total": 0.6136589646339417,
+        "spec_energy": 0.38634100556373596,
+        "kam_title": "收入确认",
+        "excerpt": "【事项】收入确认 【描述】神雾节能2024年度营业收入12,334.10万元，收入的确认对公司本年度是否触发上市公司退市风险警示财务类指标至关重要。因此我们将其识别为关键审计事项。 【审计应对】1.了解和测试与收入确认相关的关键内部控制设计及运行的有效性；\r 2.根据不同的业务模式，检查相关合同约定条款，评价收入确认政策是否符合企业会计准则的要求；\r 3.检查与收入确认相关的支持性文件，核对销售合..."
+      }
+    ],
+    "csa_review_prompts": [
+      "[CSA 1504 §11-13] High MD&A-to-KAM Null-Sink escape rate: verify whether management-disclosed operational/impairment risks were substantively addressed in audit workpapers rather than omitted from Key Audit Matters.",
+      "[CSA 1504 §A34-A40] Elevated KAM boilerplate ratio (self-rollover / peer-template): request entity-specific substantive testing evidence and sample-level audit trail.",
+      "[CSA 1521 & CSA 1101] Governance/Opinion vs. Risk Conflict: clean opinion issued despite high financial or narrative red flags; escalate to EQCR partner for professional skepticism review.",
+      "[CSA 1315] Narrative-Financial Divergence: cross-check MD&A risk disclosures against as-first-reported revenue-cashflow scissors, receivables, and goodwill.",
+      "[Epistemic Triage] High fused epistemic uncertainty (u_fused): route engagement to Senior CPA manual inspection instead of automated clearance."
+    ],
+    "clean_opinion": 1,
+    "subsequent_restatement": 1,
+    "test_index": 579,
+    "view_evidence": {
+      "mis": {
+        "b1": 0.30808696150779724,
+        "u": 0.3464697599411011
+      },
+      "fin": {
+        "b1": 0.27509984374046326,
+        "u": 0.37007611989974976
+      },
+      "gov": {
+        "b1": 0.15087464451789856,
+        "u": 0.3413413465023041
+      }
+    }
+  },
+  {
+    "rank": 3,
+    "stkcd": "300081",
+    "year": 2023,
+    "p_hat": 0.34903332591056824,
+    "u_fused": 0.45279747247695923,
+    "conflict_vec": [
+      0.04812953993678093,
+      0.050294023007154465,
+      0.09368380159139633
+    ],
+    "conflict_l1": 0.19210736453533173,
+    "a_null_mean": 0.6436706781387329,
+    "mean_kam_boilerplate": 0.9559351205825806,
+    "n_valid_mda_segs": 32,
+    "n_valid_kams": 2,
+    "top_unaddressed_mda_segments": [
+      {
+        "seg_idx": 19,
+        "a_null_escape": 0.7399166226387024
+      },
+      {
+        "seg_idx": 10,
+        "a_null_escape": 0.7296719551086426
+      },
+      {
+        "seg_idx": 0,
+        "a_null_escape": 0.7191271781921387
+      }
+    ],
+    "kam_boilerplate_breakdown": [
+      {
+        "kam_idx": 0,
+        "rho_self": 0.9503111839294434,
+        "rho_peer": 0.0021369322203099728,
+        "boilerplate_total": 0.9524481296539307,
+        "spec_energy": 0.04755188524723053,
+        "kam_title": "存货跌价准备",
+        "excerpt": "【事项】存货跌价准备 【描述】截至2023年12月31日，恒信东方存货账面余额75,086.05万元，计提跌价准备33,006.87万元。由于存货账面价值较大，且存货可变现净值的确定需要管理层作出重大判断和估计，我们将存货的跌价准备确定为关键审计事项。 【审计应对】我们针对存货跌价准备所实施的主要审计程序包括:\r (1)了解、评价并测试存货跌价准备相关内部控制的设计与执行的有效性；\r (2)获取期..."
+      },
+      {
+        "kam_idx": 1,
+        "rho_self": 0.9579331278800964,
+        "rho_peer": 0.0014889943413436413,
+        "boilerplate_total": 0.9594221115112305,
+        "spec_energy": 0.040577877312898636,
+        "kam_title": "收入确认",
+        "excerpt": "【事项】收入确认 【描述】恒信东方2023年度营业总收入40,240.21万元，2022年度营业总收入48,927.89万元。由于收入是恒信东方的关键业绩指标，从而存在管理层为了达到特定目标或期望而操纵收入确认的固有风险，因而我们将收入确认识别为关键审计事项。 【审计应对】我们针对收入的确认所实施的主要审计程序包括：\r (1)了解、评价和测试与收入确认相关内部控制制度的设计及执行有效性；\r (2)..."
+      }
+    ],
+    "csa_review_prompts": [
+      "[CSA 1504 §11-13] High MD&A-to-KAM Null-Sink escape rate: verify whether management-disclosed operational/impairment risks were substantively addressed in audit workpapers rather than omitted from Key Audit Matters.",
+      "[CSA 1504 §A34-A40] Elevated KAM boilerplate ratio (self-rollover / peer-template): request entity-specific substantive testing evidence and sample-level audit trail.",
+      "[CSA 1521 & CSA 1101] Governance/Opinion vs. Risk Conflict: clean opinion issued despite high financial or narrative red flags; escalate to EQCR partner for professional skepticism review.",
+      "[CSA 1315] Narrative-Financial Divergence: cross-check MD&A risk disclosures against as-first-reported revenue-cashflow scissors, receivables, and goodwill.",
+      "[Epistemic Triage] High fused epistemic uncertainty (u_fused): route engagement to Senior CPA manual inspection instead of automated clearance."
+    ],
+    "clean_opinion": 1,
+    "subsequent_restatement": 1,
+    "test_index": 3048,
+    "view_evidence": {
+      "mis": {
+        "b1": 0.13902226090431213,
+        "u": 0.32682666182518005
+      },
+      "fin": {
+        "b1": 0.28355348110198975,
+        "u": 0.37108492851257324
+      },
+      "gov": {
+        "b1": 0.28299885988235474,
+        "u": 0.3847121000289917
+      }
+    }
+  }
+]

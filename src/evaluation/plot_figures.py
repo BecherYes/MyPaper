@@ -495,23 +495,33 @@ def plot_figure4_cards(cards: Sequence[Dict[str, Any]], out_dir: Path) -> None:
             ax.set_xticklabels([f"KAM {k['kam_idx']+1}" for k in kams])
         else:
             ax.text(0.5, 0.5, "L_k = 0\n(Null-Sink Active)", ha="center", va="center", transform=ax.transAxes)
-        ax.set_ylim(0, 1.15)
+        ax.set_ylim(0, 1.12)
         ax.set_ylabel("KAM Energy Decomposition")
         ax.set_title(
             f"Case #{card['rank']}: {card['stkcd']} ({card['year']})\n"
             f"p̂={card['p_hat']:.3f} | u={card['u_fused']:.3f} | ā_∅={card['a_null_mean']:.3f}",
             fontsize=10.2,
         )
-        if card["rank"] == 1:
-            ax.legend(loc="upper right", fontsize=8.0, frameon=True)
+
+    handles, labels = axes[0].get_legend_handles_labels()
+    if handles:
+        fig.legend(
+            handles,
+            labels,
+            loc="upper center",
+            bbox_to_anchor=(0.5, 0.99),
+            ncol=3,
+            frameon=True,
+            fontsize=9.2,
+        )
 
     fig.suptitle(
         "Figure 4: Top-3 Hidden Restatement Cases (Clean Unqualified Opinion → Subsequent Restatement)",
         fontsize=12.0,
         fontweight="bold",
-        y=1.02,
+        y=1.06,
     )
-    fig.tight_layout()
+    fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.91])
     _save_fig(fig, out_dir / "fig4_case_study_visual")
 
 

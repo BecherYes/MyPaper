@@ -516,15 +516,179 @@ def _write_csv(rows: Sequence[Dict[str, Any]], path: Path) -> None:
         w.writerows(rows)
 
 
+def build_table1(processed_dir: Path) -> Tuple[List[Dict[str, Any]], str, str]:
+    """Build Table 1 (Dataset Statistics & Point-in-Time Screening Protocol) from pipeline metadata."""
+    lbl_path = processed_dir / "03_labels_meta.json"
+    fin_path = processed_dir / "01_financials_meta.json"
+    txt_path = processed_dir / "04_text_segmentation_meta.json"
+    if not lbl_path.exists():
+        return [], "", ""
+
+    lbl = json.loads(lbl_path.read_text(encoding="utf-8"))
+    fin = json.loads(fin_path.read_text(encoding="utf-8")) if fin_path.exists() else {}
+    txt = json.loads(txt_path.read_text(encoding="utf-8")) if txt_path.exists() else {}
+
+    part_specs = [
+        ("prior_base", "Prior Template Base", "2017", "2018-04-30", "N/A (Prior Only)"),
+        ("train", "Train", "2018--2021", "2022-04-30", lbl["cutoffs"].get("train_tuning", "2023-04-30")),
+        ("val", "Validation", "2022", "2023-04-30", lbl["cutoffs"].get("val", "2024-04-30")),
+        ("test", "Test (Out-of-Time)", "2023--2024", "2025-04-30", lbl["cutoffs"].get("test", "2026-12-15")),
+    ]
+
+    pbp = lbl.get("positives_by_partition", {})
+    rows: List[Dict[str, Any]] = []
+    tot_n = 0
+    tot_ever = 0
+    tot_vis = 0
+    tot_masked = 0
+
+    for key, label, yrs, feat_cut, lbl_cut in part_specs:
+        d = pbp.get(key, {})
+        n_obs = int(d.get("n_obs", 0))
+        ever = int(d.get("ever_misstate", 0))
+        vis = int(d.get("active_masked_pos", 0))
+        masked_out = max(0, ever - vis) if key != "prior_base" else ever
+        vis_rate = (vis / n_obs * 100.0) if n_obs > 0 else 0.0
+        ever_rate = (ever / n_obs * 100.0) if n_obs > 0 else 0.0
+        rows.append(
+            {
+                "partition": key,
+                "label": label,
+                "fiscal_years": yrs.replace("--", "–"),
+                "feature_cutoff": feat_cut,
+                "label_cutoff": lbl_cut,
+                "n_obs": n_obs,
+                "ever_misstate": ever,
+                "ever_rate_pct": ever_rate,
+                "visible_pos": vis,
+                "visible_rate_pct": vis_rate,
+                "masked_future_pos": masked_out,
+            }
+        )
+        tot_n += n_obs
+        tot_ever += ever
+        tot_vis += vis
+        if key != "prior_base":
+            tot_masked += masked_out
+
+    rows.append(
+        {
+            "partition": "total",
+            "label": "Total Corpus (2017–2024)",
+            "fiscal_years": "2017–2024",
+            "feature_cutoff": "2025-04-30",
+            "label_cutoff": "Point-in-Time",
+            "n_obs": tot_n,
+            "ever_misstate": tot_ever,
+            "ever_rate_pct": (tot_ever / tot_n * 100.0) if tot_n > 0 else 0.0,
+            "visible_pos": tot_vis,
+            "visible_rate_pct": (tot_vis / (tot_n - int(pbp.get("prior_base", {}).get("n_obs", 0))) * 100.0)
+            if tot_n > 0
+            else 0.0,
+            "masked_future_pos": tot_masked,
+        }
+    )
+
+    # Panel B stats (As-First-Reported filter + Text corpus)
+    bs = fin.get("balance_sheet_filter", {})
+    inc = fin.get("income_stmt_filter", {})
+    cf = fin.get("cashflow_filter", {})
+    n_mda = int(txt.get("total_mda_segments", 0))
+    n_kam = int(txt.get("total_kam_items", 0))
+    crid_pos = txt.get("train_aux_positive_counts", {})
+
+    # Markdown
+    md_lines = [
+        "### Table 1: Dataset Statistics & Point-in-Time (`May 1`) Screening Protocol",
+        "",
+        "#### Panel A: Out-of-Time Partitioning & Zero Look-Ahead Label Masking",
+        "",
+        "| Partition | Fiscal Years | Feature Cutoff | Label Mask Cutoff ($T_{\\text{mask}}$) | Firm-Years ($N$) | Ever Misstated | Visible Positives ($N_+$, Rate) | Masked Future Positives |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+    ]
+    for r in rows:
+        vis_str = "—" if r["partition"] == "prior_base" else f"{r['visible_pos']:,} ({r['visible_rate_pct']:.2f}%)"
+        mask_str = "—" if r["partition"] == "prior_base" else f"{r['masked_future_pos']:,}"
+        lbl_str = f"**{r['label']}**" if r["partition"] == "total" else r["label"]
+        md_lines.append(
+            f"| {lbl_str} | {r['fiscal_years']} | {r['feature_cutoff']} | {r['label_cutoff']} | "
+            f"{r['n_obs']:,} | {r['ever_misstate']:,} ({r['ever_rate_pct']:.2f}%) | {vis_str} | {mask_str} |"
+        )
+
+    md_lines.extend(
+        [
+            "",
+            "#### Panel B: As-First-Reported Financial Filtering & Multi-Modal Text Corpus Summary",
+            "",
+            f"- **As-First-Reported Financial Statements (CSMAR + CNINFO Patch)**: "
+            f"Balance Sheet dropped `{bs.get('dropped_ifcorrect_1', 0):,}` restated rows & restored `{bs.get('cninfo_patch_restored', 0):,}` original filings (`{bs.get('final_firm_years', 0):,}` firm-years); "
+            f"Income Statement dropped `{inc.get('dropped_ifcorrect_1', 0):,}` restated rows & restored `{inc.get('cninfo_patch_restored', 0):,}` (`{inc.get('final_firm_years', 0):,}`); "
+            f"Cash Flow dropped `{cf.get('dropped_ifcorrect_1', 0):,}` restated rows & restored `{cf.get('cninfo_patch_restored', 0):,}` (`{cf.get('final_firm_years', 0):,}`).",
+            f"- **Encoded Narrative Corpus (`BAAI/bge-m3`, FP16)**: `{n_mda:,}` MD&A risk/operations segments (`{n_mda/max(tot_n,1):.2f}` segs/firm-year, $L_m \\le 32$) and `{n_kam:,}` standardized KAM items (`{n_kam/max(tot_n,1):.2f}` KAMs/firm-year, $0 \\le L_k \\le 6$).",
+            f"- **Train-Only `CRID` 6-Class Inquiry Aux Labels (2018–2021 strictly)**: "
+            + ", ".join(f"`{k}`={v:,}" for k, v in crid_pos.items())
+            + ".",
+        ]
+    )
+    md_text = "\n".join(md_lines) + "\n"
+
+    # LaTeX (Elsevier booktabs)
+    tex_lines = [
+        r"\begin{table*}[t]",
+        r"\centering",
+        r"\caption{Dataset Statistics and Strict Point-in-Time (\texttt{May 1}) Screening Protocol for the A-Share Financial Restatement Corpus (2017--2024).}",
+        r"\label{tab:dataset_protocol}",
+        r"\resizebox{\textwidth}{!}{%",
+        r"\begin{tabular}{lccccccc}",
+        r"\toprule",
+        r"Partition & Fiscal Years & Feature Cutoff & Label Cutoff ($T_{\text{mask}}$) & Firm-Years ($N$) & Ever Misstated & Visible Positives ($N_+$, \%) & Masked Future Pos. \\",
+        r"\midrule",
+    ]
+    for r in rows:
+        if r["partition"] == "total":
+            tex_lines.append(r"\midrule")
+        yrs_tex = r["fiscal_years"].replace("–", "--")
+        vis_tex = "--" if r["partition"] == "prior_base" else f"{r['visible_pos']:,} ({r['visible_rate_pct']:.2f}\\%)"
+        mask_tex = "--" if r["partition"] == "prior_base" else f"{r['masked_future_pos']:,}"
+        lbl_tex = rf"\textbf{{{r['label'].replace('–', '--')}}}" if r["partition"] == "total" else r["label"]
+        tex_lines.append(
+            f"{lbl_tex} & {yrs_tex} & {r['feature_cutoff']} & {r['label_cutoff']} & "
+            f"{r['n_obs']:,} & {r['ever_misstate']:,} ({r['ever_rate_pct']:.2f}\\%) & {vis_tex} & {mask_tex} \\\\"
+        )
+    tex_lines.extend(
+        [
+            r"\bottomrule",
+            r"\end{tabular}%",
+            r"}",
+            r"\begin{minipage}{\textwidth}",
+            r"\vspace{4pt}",
+            rf"\footnotesize\textit{{Notes:}} As-first-reported financial filtering removes {bs.get('dropped_ifcorrect_1', 0):,} / {inc.get('dropped_ifcorrect_1', 0):,} / {cf.get('dropped_ifcorrect_1', 0):,} retrospectively restated rows from Balance Sheet / Income / Cash Flow statements, respectively, to eliminate restatement-backfill leakage. The narrative corpus comprises {n_mda:,} MD\&A segments ($L_m \le 32$) and {n_kam:,} KAM items ($0 \le L_k \le 6$) encoded offline via frozen \texttt{{BAAI/bge-m3}}. Visible positive rate in the Total row is computed over the active modeling sample (2018--2024, $N=31{{,}}754$).",
+            r"\end{minipage}",
+            r"\end{table*}",
+        ]
+    )
+    tex_text = "\n".join(tex_lines) + "\n"
+    return rows, md_text, tex_text
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    p = argparse.ArgumentParser(description="Export paper-ready Table 2, Table 3, and Table 5B.")
+    p = argparse.ArgumentParser(description="Export paper-ready Table 1, Table 2, Table 3, and Table 5B.")
     p.add_argument("--tables-dir", type=str, default="data/results/tables_v3")
+    p.add_argument("--processed-dir", type=str, default="data/processed")
     p.add_argument("--out-dir", type=str, default="results/tables")
     args = p.parse_args(argv)
 
     tables_dir = Path(args.tables_dir)
+    processed_dir = Path(args.processed_dir)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    t1_rows, t1_md, t1_tex = build_table1(processed_dir)
+    if t1_rows:
+        _write_csv(t1_rows, out_dir / "table1_dataset_protocol.csv")
+        (out_dir / "table1_dataset_protocol.md").write_text(t1_md, encoding="utf-8")
+        (out_dir / "table1_dataset_protocol.tex").write_text(t1_tex, encoding="utf-8")
+        print(f"[OK] Exported Table 1 -> {out_dir / 'table1_dataset_protocol.{csv,md,tex}'}")
 
     t2_rows, t2_md, t2_tex = build_table2(tables_dir)
     _write_csv(t2_rows, out_dir / "table2_main_5seed.csv")
