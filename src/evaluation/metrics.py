@@ -279,9 +279,13 @@ def export_results_table(
         return
     csv_path = Path(out_csv)
     csv_path.parent.mkdir(parents=True, exist_ok=True)
-    fieldnames = list(rows[0].keys())
+    fieldnames: List[str] = []
+    for r in rows:
+        for k in r.keys():
+            if k not in fieldnames:
+                fieldnames.append(k)
     with open(csv_path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer = csv.DictWriter(f, fieldnames=fieldnames, restval="")
         writer.writeheader()
         writer.writerows(rows)
 
@@ -300,7 +304,7 @@ def export_results_table(
         for r in rows:
             vals = []
             for k in fieldnames:
-                v = r[k]
+                v = r.get(k, "")
                 vals.append(f"{v:.4f}" if isinstance(v, float) else str(v))
             lines.append("| " + " | ".join(vals) + " |")
         md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
