@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import gc
 import json
 import random
 import sys
@@ -309,6 +310,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 bundle, part_idx, seed=args.seed, use_refit_2024_labels=args.use_refit_2024_labels
             )
         )
+        gc.collect()
 
     if not _HAS_TORCH:
         print("[WARN] PyTorch not installed in this Python environment; skipping neural training.")

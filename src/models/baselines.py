@@ -207,25 +207,34 @@ def pool_text_features_np(
     kam_mask: np.ndarray,
     rho_self_mean: np.ndarray,
     rho_peer_mean: np.ndarray,
+    chunk_size: int = 1024,
 ) -> np.ndarray:
-    """Compute masked mean-pooled `[mda_mean, kam_mean, rho_self_mean, rho_peer_mean]`."""
-    m_mask = mda_mask.astype(np.float32)
-    m_den = np.maximum(m_mask.sum(axis=1, keepdims=True), 1.0)
-    mda_mean = (e_mda.astype(np.float32) * m_mask[:, :, None]).sum(axis=1) / m_den
+    """Compute masked mean-pooled `[mda_mean, kam_mean, rho_self_mean, rho_peer_mean]`.
 
-    k_mask = kam_mask.astype(np.float32)
-    k_den = np.maximum(k_mask.sum(axis=1, keepdims=True), 1.0)
-    kam_mean = (e_kam_spec.astype(np.float32) * k_mask[:, :, None]).sum(axis=1) / k_den
+    Processed in chunks to avoid allocating full float32 copies of `(N, 32, 1024)`
+    tensors (keeps peak CPU RAM under ~100 MB on standard 12 GB Colab runtimes).
+    """
+    n = e_mda.shape[0]
+    d = e_mda.shape[2]
+    out = np.empty((n, d * 2 + 2), dtype=np.float32)
 
-    return np.concatenate(
-        [
-            mda_mean,
-            kam_mean,
-            rho_self_mean.astype(np.float32)[:, None],
-            rho_peer_mean.astype(np.float32)[:, None],
-        ],
-        axis=1,
-    )
+    for start in range(0, n, chunk_size):
+        end = min(start + chunk_size, n)
+
+        m_mask = mda_mask[start:end].astype(np.float32)
+        m_den = np.maximum(m_mask.sum(axis=1, keepdims=True), 1.0)
+        m_chunk = e_mda[start:end].astype(np.float32, copy=False)
+        out[start:end, :d] = (m_chunk * m_mask[:, :, None]).sum(axis=1) / m_den
+
+        k_mask = kam_mask[start:end].astype(np.float32)
+        k_den = np.maximum(k_mask.sum(axis=1, keepdims=True), 1.0)
+        k_chunk = e_kam_spec[start:end].astype(np.float32, copy=False)
+        out[start:end, d : 2 * d] = (k_chunk * k_mask[:, :, None]).sum(axis=1) / k_den
+
+        out[start:end, 2 * d] = rho_self_mean[start:end].astype(np.float32, copy=False)
+        out[start:end, 2 * d + 1] = rho_peer_mean[start:end].astype(np.float32, copy=False)
+
+    return out
 
 
 if _HAS_TORCH:
