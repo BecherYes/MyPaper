@@ -94,6 +94,23 @@ def test_logistic_baseline_scipy_fallback() -> None:
     assert roc_auc_score_np(y, probs) > 0.90
 
 
+def test_platt_calibration_improves_ece_and_preserves_ranking() -> None:
+    from src.models.train_e1 import apply_platt_calibration, fit_platt_calibration
+
+    rng = np.random.RandomState(7)
+    logits = rng.randn(1000) * 1.5
+    # Generate imbalanced labels (~8% positive) with overconfident uncalibrated logits
+    true_p = 1.0 / (1.0 + np.exp(-(logits - 2.5)))
+    y = (rng.rand(1000) < true_p).astype(np.float64)
+    raw_p = 1.0 / (1.0 + np.exp(-logits))
+
+    scale, bias = fit_platt_calibration(logits, y)
+    assert scale > 0.0
+    cal_p = apply_platt_calibration(logits, scale, bias)
+    assert np.isclose(roc_auc_score_np(y, raw_p), roc_auc_score_np(y, cal_p), atol=1e-6)
+    assert expected_calibration_error(y, cal_p) < expected_calibration_error(y, raw_p)
+
+
 # ---------------------------------------------------------------------------
 # PyTorch DeBoil-EDL Tests
 # ---------------------------------------------------------------------------

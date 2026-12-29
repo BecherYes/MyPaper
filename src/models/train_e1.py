@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
+from scipy.optimize import minimize
 
 # Ensure repository root is on sys.path when invoked as `python src/models/train_e1.py`
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -125,7 +126,7 @@ def predict_model(
 ) -> Dict[str, np.ndarray]:
     """Run inference on Val/Test using an eval-mode copy with aux head stripped."""
     model.eval()
-    probs, us, ks, c_vecs = [], [], [], []
+    probs, logits, us, ks, c_vecs = [], [], [], [], []
     ys = []
     for batch in loader:
         e_mda = batch["e_mda"].to(device, non_blocking=True)
@@ -151,6 +152,7 @@ def predict_model(
             )
 
         probs.append(out["prob"].detach().cpu().numpy())  # type: ignore[union-attr]
+        logits.append(out["logit"].detach().cpu().numpy())  # type: ignore[union-attr]
         us.append(out["u_fused"].detach().cpu().numpy())  # type: ignore[union-attr]
         ks.append(out["k_total"].detach().cpu().numpy())  # type: ignore[union-attr]
         c_vecs.append(out["conflict_vec"].detach().cpu().numpy())  # type: ignore[union-attr]
@@ -159,10 +161,34 @@ def predict_model(
     return {
         "y_true": np.concatenate(ys, axis=0),
         "prob": np.concatenate(probs, axis=0),
+        "logit": np.concatenate(logits, axis=0),
         "u_fused": np.concatenate(us, axis=0),
         "k_total": np.concatenate(ks, axis=0),
         "conflict_vec": np.concatenate(c_vecs, axis=0),
     }
+
+
+def fit_platt_calibration(val_logits: np.ndarray, val_y: np.ndarray) -> Tuple[float, float]:
+    """Fit monotonic temperature+bias calibration strictly on Val logits (a > 0)."""
+    z = np.asarray(val_logits, dtype=np.float64).reshape(-1)
+    y = np.asarray(val_y, dtype=np.float64).reshape(-1)
+
+    def nll(params: np.ndarray) -> float:
+        a = np.exp(np.clip(params[0], -4.0, 4.0))
+        b = params[1]
+        s = np.clip(a * z + b, -30.0, 30.0)
+        loss = np.maximum(s, 0.0) - s * y + np.log1p(np.exp(-np.abs(s)))
+        return float(np.mean(loss) + 1e-4 * (params[0] ** 2))
+
+    res = minimize(nll, np.array([0.0, 0.0], dtype=np.float64), method="BFGS")
+    scale = float(np.exp(np.clip(res.x[0], -4.0, 4.0)))
+    bias = float(res.x[1])
+    return scale, bias
+
+
+def apply_platt_calibration(logits: np.ndarray, scale: float, bias: float) -> np.ndarray:
+    s = np.clip(scale * np.asarray(logits, dtype=np.float64) + bias, -30.0, 30.0)
+    return (1.0 / (1.0 + np.exp(-s))).astype(np.float64)
 
 
 def run_tabular_baselines(
@@ -282,6 +308,9 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--patience", type=int, default=6)
     p.add_argument("--ablation", type=str, default="full", choices=list(ABLATION_CHOICES))
     p.add_argument("--use-refit-2024-labels", action="store_true")
+    p.add_argument("--pos-weight", type=float, default=1.5, help="Positive class weight in BCE/EDL loss (mild to preserve calibration).")
+    p.add_argument("--edl-weight", type=float, default=0.35, help="Weight on per-view Dirichlet Bayes risk.")
+    p.add_argument("--no-val-calibrate", action="store_true", help="Disable Val-only Platt temperature calibration.")
     p.add_argument("--run-baselines", action="store_true")
     p.add_argument("--smoke-test", action="store_true", help="Run fast 2-epoch smoke test on a subset.")
     p.add_argument("--out-dir", type=str, default="results/tables")
@@ -342,6 +371,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     y_va_all = get_target_array(bundle, "val")
     y_te_all = get_target_array(bundle, "test")
 
+    # Isolate RNG strictly before DeBoil-EDL model init & DataLoader shuffling so
+    # `--run-baselines` NEVER perturbs DeBoil-EDL reproducibility across ablations.
+    set_seed(args.seed)
+
     ds_train = E1Dataset(bundle, tr_idx, y_tr_all, include_aux=True)
     ds_val = E1Dataset(bundle, va_idx, y_va_all, include_aux=False)
     ds_test = E1Dataset(bundle, te_idx, y_te_all, include_aux=False)
@@ -368,21 +401,29 @@ def main(argv: Optional[List[str]] = None) -> int:
         pin_memory=(device.type == "cuda"),
     )
 
-    cfg = DeBoilEDLConfig(ablation=args.ablation, dropout=args.dropout)
+    train_base_rate = float(np.clip(y_tr_all[tr_idx].mean(), 1e-3, 1.0 - 1e-3))
+    cfg = DeBoilEDLConfig(
+        ablation=args.ablation,
+        dropout=args.dropout,
+        base_rate=train_base_rate,
+    )
     model = DeBoilEDL(cfg).to(device)
     n_params = model.count_parameters(trainable_only=True)
-    print(f"[INFO] DeBoil-EDL trainable parameters: {n_params:,} (has_aux_head={model.has_aux_head})")
+    print(
+        f"[INFO] DeBoil-EDL v2 trainable parameters: {n_params:,} "
+        f"(has_aux_head={model.has_aux_head}, base_rate={train_base_rate:.4f})"
+    )
 
-    n_pos_tr = max(float(y_tr_all[tr_idx].sum()), 1.0)
-    n_neg_tr = max(float(len(tr_idx)) - n_pos_tr, 1.0)
-    pos_weight = n_neg_tr / n_pos_tr
     criterion = DeBoilEDLLoss(
-        pos_weight=pos_weight,
+        pos_weight=args.pos_weight,
+        edl_weight=args.edl_weight,
         kl_lambda=args.kl_lambda,
-        kl_anneal_epochs=max(1, min(10, args.epochs)),
+        kl_anneal_epochs=max(1, min(8, args.epochs)),
         aux_gamma=args.aux_gamma if cfg.use_crid_aux_head else 0.0,
     )
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    optimizer = torch.optim.AdamW(
+        model.parameter_groups(base_lr=args.lr, weight_decay=args.weight_decay)
+    )
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, args.epochs))
     scaler = torch.amp.GradScaler("cuda", enabled=(args.amp and device.type == "cuda"))
 
@@ -484,10 +525,21 @@ def main(argv: Optional[List[str]] = None) -> int:
     assert not model.has_aux_head, "Aux head must be physically removed before inference!"
 
     val_pred = predict_model(model, dl_val, device=device, use_amp=args.amp)
-    val_metrics = compute_all_metrics(val_pred["y_true"], val_pred["prob"], threshold=best_threshold)
-
     test_pred = predict_model(model, dl_test, device=device, use_amp=args.amp)
-    test_metrics = compute_all_metrics(test_pred["y_true"], test_pred["prob"], threshold=best_threshold)
+
+    # Val-only monotonic temperature + bias calibration (zero test leakage; preserves ranking)
+    if args.no_val_calibrate:
+        cal_scale, cal_bias = 1.0, 0.0
+        val_prob_cal = val_pred["prob"]
+        test_prob_cal = test_pred["prob"]
+    else:
+        cal_scale, cal_bias = fit_platt_calibration(val_pred["logit"], val_pred["y_true"])
+        val_prob_cal = apply_platt_calibration(val_pred["logit"], cal_scale, cal_bias)
+        test_prob_cal = apply_platt_calibration(test_pred["logit"], cal_scale, cal_bias)
+
+    best_threshold = find_best_f1_threshold(val_pred["y_true"], val_prob_cal)
+    val_metrics = compute_all_metrics(val_pred["y_true"], val_prob_cal, threshold=best_threshold)
+    test_metrics = compute_all_metrics(test_pred["y_true"], test_prob_cal, threshold=best_threshold)
     triage = triage_quadrant_summary(
         test_pred["y_true"],
         test_pred["u_fused"],
@@ -502,6 +554,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "config": cfg.__dict__,
                 "state_dict": model.state_dict(),
                 "threshold": best_threshold,
+                "cal_scale": cal_scale,
+                "cal_bias": cal_bias,
                 "seed": args.seed,
             },
             ckpt_path,

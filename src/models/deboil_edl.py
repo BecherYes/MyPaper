@@ -1,26 +1,27 @@
-"""DeBoil-EDL: Hierarchical Semantic Decoupling & Conflict-Aware Evidential Fusion.
+"""DeBoil-EDL v2: Hierarchical Semantic Decoupling & Conflict-Aware Evidential Fusion.
 
 Implements the trainable neural architecture for Track E (`E1`) financial restatement
 risk prediction under strict Out-of-Time panel evaluation:
-1. Risk Latent Projection Adapters (`1024-d -> 256-d` + LayerNorm + Dropout).
+1. Regularized Risk Latent Projection Adapters (`1024-d -> 256-d` + LayerNorm + Dropout).
 2. Null-Sink (`k_0`, `v_0 = 0`) Asymmetric Cross-Document Risk-Omission Attention
    with native `L_k = 0` support (statutory disclaimer / no-KAM reports).
-3. Gated Residual MLP encoders for 28-d as-first-reported financial ratios and
-   10-d audit governance & lagged (`t-1`, `t-2`) inquiry history.
+3. Input-normalized Gated Residual MLP encoders for 28-d as-first-reported financial
+   ratios and 10-d audit governance & lagged (`t-1`, `t-2`) inquiry history.
 4. Three-View Synchronous Symmetric Yager Conflict-Preserving Subjective Logic Fusion
-   with monotonic non-negative Directional Audit Conflict Gate.
+   with learnable per-view reliability discounting (`tau_v > 0`), Subjective Logic
+   prior-anchored projected probability (`b1 + a * u`, Josang 2016), and monotonic
+   non-negative Directional Audit Conflict Gate (`w_c >= 0`).
 5. Train-only `CRID` 6-class annual report inquiry topic auxiliary head (physically
    removed via `strip_aux_head()` before Val/Test inference).
 
 All probabilistic / evidential math runs in `float32` inside `amp.autocast` to keep
-`fp16/bf16` training on RTX 3050 (4-8GB VRAM) numerically stable and fast.
+`fp16/bf16` training on RTX 3050 / Colab GPU numerically stable and fast.
 """
 
 from __future__ import annotations
 
-import itertools
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Dict, Optional, Sequence, Tuple
 
 import torch
@@ -45,7 +46,7 @@ ABLATION_CHOICES: Tuple[str, ...] = (
 
 @dataclass
 class DeBoilEDLConfig:
-    """Configuration for DeBoil-EDL architecture and ablation switches."""
+    """Configuration for DeBoil-EDL v2 architecture and ablation switches."""
 
     emb_dim: int = 1024
     hidden_dim: int = 256
@@ -53,6 +54,9 @@ class DeBoilEDLConfig:
     gov_dim: int = 10
     aux_dim: int = 6
     dropout: float = 0.2
+    text_dropout: float = 0.35
+    tabular_dropout: float = 0.15
+    base_rate: float = 0.118  # Empirical Train positive rate prior `a` in Josang (2016)
     ablation: str = "full"
     # Derived / overrideable flags
     use_null_sink: bool = True
@@ -135,7 +139,6 @@ def symmetric_yager_fuse(
     k_total = (1.0 - (prod_b0_u + prod_b1_u) + prod_u).clamp(min=0.0, max=1.0)
     u_fused = (1.0 - b0_fused - b1_fused).clamp(min=0.0, max=1.0)
 
-    # Guard against tiny floating-point overshoot so b0 + b1 + u == 1 exactly
     total = (b0_fused + b1_fused + u_fused).clamp(min=eps)
     b0_fused = b0_fused / total
     b1_fused = b1_fused / total
@@ -173,9 +176,21 @@ def dempster_fuse(
     return b0_cur, b1_cur, u_cur, k_acc
 
 
-def evidence_to_opinion(logits: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Convert raw 2-d head logits into Dirichlet params `alpha` and opinion `(b0, b1, u)`."""
+def evidence_to_opinion(
+    logits: torch.Tensor,
+    reliability: Optional[torch.Tensor] = None,
+    max_evidence: float = 20.0,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Convert 2-d head logits into Dirichlet params `alpha` and discounted opinion `(b0, b1, u)`.
+
+    Applies bounded evidence activation (`softplus` capped smoothly via `tanh`) and
+    optional positive reliability discounting (`tau > 0`, transferring discounted
+    mass into epistemic uncertainty `u` so noisy views cannot over-dominate Yager fusion).
+    """
     e = F.softplus(logits.float())
+    e = max_evidence * torch.tanh(e / max_evidence)
+    if reliability is not None:
+        e = e * F.softplus(reliability.float())
     alpha = e + 1.0
     strength = alpha.sum(dim=-1)  # S = alpha_0 + alpha_1 >= 2
     b0 = e[..., 0] / strength
@@ -187,15 +202,16 @@ def evidence_to_opinion(logits: torch.Tensor) -> Tuple[torch.Tensor, torch.Tenso
 class RiskProjectionAdapter(nn.Module):
     """Projects frozen BGE-M3 1024-d vectors into trainable 256-d risk latent space."""
 
-    def __init__(self, in_dim: int = 1024, out_dim: int = 256, dropout: float = 0.2) -> None:
+    def __init__(self, in_dim: int = 1024, out_dim: int = 256, dropout: float = 0.35) -> None:
         super().__init__()
+        self.in_drop = nn.Dropout(min(0.2, dropout * 0.5))
         self.proj = nn.Linear(in_dim, out_dim)
         self.norm = nn.LayerNorm(out_dim)
         self.act = nn.GELU()
         self.drop = nn.Dropout(dropout)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.drop(self.act(self.norm(self.proj(x))))
+        return self.drop(self.act(self.norm(self.proj(self.in_drop(x)))))
 
 
 class NullSinkCrossAttention(nn.Module):
@@ -209,7 +225,7 @@ class NullSinkCrossAttention(nn.Module):
     def __init__(
         self,
         hidden_dim: int = 256,
-        dropout: float = 0.2,
+        dropout: float = 0.35,
         use_null_sink: bool = True,
     ) -> None:
         super().__init__()
@@ -264,22 +280,18 @@ class NullSinkCrossAttention(nn.Module):
         kam_mask_bool = kam_mask.bool()
         mda_mask_bool = mda_mask.bool()
 
-        # Compute attention logits in float32 for AMP stability
         if self.use_null_sink:
             k_null = self.k_null.expand(bsz, 1, d_h)
             k_all = torch.cat([k_real, k_null], dim=1)  # [B, L_k + 1, D]
             logits = torch.bmm(q.float(), k_all.float().transpose(1, 2)) * self.scale
             null_valid = torch.ones((bsz, 1), dtype=torch.bool, device=kam_mask.device)
             key_mask = torch.cat([kam_mask_bool, null_valid], dim=1)  # [B, L_k + 1]
-            logits = logits.masked_fill(~key_mask.unsqueeze(1), -1e4)
-            # Use exact -inf only for softmax so masked real slots get strict 0.0 weight
             logits = logits.masked_fill(~key_mask.unsqueeze(1), float("-inf"))
             attn = torch.softmax(logits, dim=-1)  # [B, L_m, L_k + 1]
             attn_real = attn[:, :, :l_k]
             a_null = attn[:, :, l_k]  # [B, L_m]
             ctx = torch.bmm(attn_real.to(v_real.dtype), v_real)  # v_null == 0
         else:
-            # Standard softmax ablation without null sink; protect L_k == 0 rows from NaN
             logits = torch.bmm(q.float(), k_real.float().transpose(1, 2)) * self.scale
             has_kam = kam_mask_bool.any(dim=1)  # [B]
             safe_logits = logits.masked_fill(~kam_mask_bool.unsqueeze(1), -1e4)
@@ -305,7 +317,6 @@ class NullSinkCrossAttention(nn.Module):
         d_mat = diff * gate
         d_mat = self.ffn_norm(d_mat + self.ffn(d_mat))
 
-        # Masked attention pooling over valid MD&A segments
         pool_scores = self.attn_pool(d_mat).squeeze(-1).float()  # [B, L_m]
         has_mda = mda_mask_bool.any(dim=1)
         pool_scores = pool_scores.masked_fill(~mda_mask_bool, -1e4)
@@ -315,16 +326,15 @@ class NullSinkCrossAttention(nn.Module):
         pool_w = torch.where(has_mda.unsqueeze(1), pool_w, torch.zeros_like(pool_w))
         pooled = torch.bmm(pool_w.unsqueeze(1).to(d_mat.dtype), d_mat).squeeze(1)
 
-        # Masked mean escape rate a_null_mean
         mda_lens = mda_mask_bool.float().sum(dim=1).clamp(min=1.0)
         a_null_mean = (a_null * mda_mask_bool.float()).sum(dim=1) / mda_lens
         return self.drop(pooled), a_null, a_null_mean
 
 
 class GatedResidualBlock(nn.Module):
-    """Lightweight gated residual block for tabular financial & governance views."""
+    """SwiGLU-style gated residual block for tabular financial & governance views."""
 
-    def __init__(self, dim: int, dropout: float = 0.2) -> None:
+    def __init__(self, dim: int, dropout: float = 0.15) -> None:
         super().__init__()
         self.norm = nn.LayerNorm(dim)
         self.fc1 = nn.Linear(dim, dim * 2)
@@ -340,20 +350,21 @@ class GatedResidualBlock(nn.Module):
 
 
 class GatedResidualMLP(nn.Module):
-    """Encodes tabular numeric features with input projection + gated residual blocks."""
+    """Encodes tabular numeric features with input normalization + gated residual blocks."""
 
     def __init__(
         self,
         in_dim: int,
         hidden_dim: int,
-        num_blocks: int = 2,
-        dropout: float = 0.2,
+        num_blocks: int = 3,
+        dropout: float = 0.15,
     ) -> None:
         super().__init__()
+        self.in_norm = nn.LayerNorm(in_dim)
         self.in_proj = nn.Sequential(
             nn.Linear(in_dim, hidden_dim),
             nn.LayerNorm(hidden_dim),
-            nn.GELU(),
+            nn.SiLU(),
             nn.Dropout(dropout),
         )
         self.blocks = nn.ModuleList(
@@ -362,7 +373,7 @@ class GatedResidualMLP(nn.Module):
         self.out_norm = nn.LayerNorm(hidden_dim)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        h = self.in_proj(x)
+        h = self.in_proj(self.in_norm(x))
         for blk in self.blocks:
             h = blk(h)
         return self.out_norm(h)
@@ -375,6 +386,7 @@ class EvidenceHead(nn.Module):
         super().__init__()
         self.net = nn.Sequential(
             nn.Linear(in_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
             nn.GELU(),
             nn.Dropout(dropout),
             nn.Linear(hidden_dim, 2),
@@ -385,7 +397,7 @@ class EvidenceHead(nn.Module):
 
 
 class DeBoilEDL(nn.Module):
-    """Main `DeBoil-EDL` model combining semantic decoupling, Null-Sink, and Yager EDL."""
+    """Main `DeBoil-EDL` v2 model combining semantic decoupling, Null-Sink, and Yager EDL."""
 
     def __init__(self, config: Optional[DeBoilEDLConfig] = None) -> None:
         super().__init__()
@@ -394,41 +406,54 @@ class DeBoilEDL(nn.Module):
 
         # View 1: Text cross-document misalignment (`mis`)
         if c.use_text_view:
-            self.mda_adapter = RiskProjectionAdapter(c.emb_dim, c.hidden_dim, c.dropout)
-            self.kam_adapter = RiskProjectionAdapter(c.emb_dim, c.hidden_dim, c.dropout)
+            self.mda_adapter = RiskProjectionAdapter(c.emb_dim, c.hidden_dim, c.text_dropout)
+            self.kam_adapter = RiskProjectionAdapter(c.emb_dim, c.hidden_dim, c.text_dropout)
             self.cross_attn = NullSinkCrossAttention(
                 hidden_dim=c.hidden_dim,
-                dropout=c.dropout,
+                dropout=c.text_dropout,
                 use_null_sink=c.use_null_sink,
             )
             self.mis_dim = c.hidden_dim + 3  # [AttnPool(D); rho_self_bar; rho_peer_bar; a_null_bar]
-            self.mis_head = EvidenceHead(self.mis_dim, c.hidden_dim // 2, c.dropout)
+            self.mis_head = EvidenceHead(self.mis_dim, c.hidden_dim // 2, c.text_dropout)
+            # Initialized slightly conservative (~0.45) so high-dim text cannot overwhelm tabular views
+            self.raw_tau_mis = nn.Parameter(torch.tensor(-0.55, dtype=torch.float32))
         else:
             self.mda_adapter = None
             self.kam_adapter = None
             self.cross_attn = None
             self.mis_dim = 0
             self.mis_head = None
+            self.register_parameter("raw_tau_mis", None)
 
         # View 2: As-first-reported 28-d financial ratios (`fin`)
         if c.use_fin_view:
-            self.fin_encoder = GatedResidualMLP(c.fin_dim, 128, num_blocks=2, dropout=c.dropout)
-            self.fin_head = EvidenceHead(128, 64, c.dropout)
+            self.fin_encoder = GatedResidualMLP(c.fin_dim, 192, num_blocks=3, dropout=c.tabular_dropout)
+            self.fin_head = EvidenceHead(192, 96, c.tabular_dropout)
+            self.raw_tau_fin = nn.Parameter(torch.tensor(0.55, dtype=torch.float32))
         else:
             self.fin_encoder = None
             self.fin_head = None
+            self.register_parameter("raw_tau_fin", None)
 
         # View 3: 10-d governance & lagged inquiry history (`gov`)
         if c.use_gov_view:
-            self.gov_encoder = GatedResidualMLP(c.gov_dim, 64, num_blocks=2, dropout=c.dropout)
-            self.gov_head = EvidenceHead(64, 32, c.dropout)
+            self.gov_encoder = GatedResidualMLP(c.gov_dim, 96, num_blocks=2, dropout=c.tabular_dropout)
+            self.gov_head = EvidenceHead(96, 48, c.tabular_dropout)
+            self.raw_tau_gov = nn.Parameter(torch.tensor(0.35, dtype=torch.float32))
         else:
             self.gov_encoder = None
             self.gov_head = None
+            self.register_parameter("raw_tau_gov", None)
+
+        # Subjective Logic prior base rate `a = sigmoid(raw_base_rate)` (Josang 2016)
+        p0 = min(max(float(c.base_rate), 1e-3), 1.0 - 1e-3)
+        self.raw_base_rate = nn.Parameter(
+            torch.tensor(math.log(p0 / (1.0 - p0)), dtype=torch.float32)
+        )
 
         # Monotonic non-negative directional audit conflict gate `w_c = softplus(raw_w_c) >= 0`
         if c.use_directional_conflict_gate and c.use_text_view and c.use_fin_view and c.use_gov_view:
-            self.raw_w_c = nn.Parameter(torch.full((3,), -1.0))
+            self.raw_w_c = nn.Parameter(torch.full((3,), -1.5, dtype=torch.float32))
         else:
             self.register_parameter("raw_w_c", None)
 
@@ -437,7 +462,7 @@ class DeBoilEDL(nn.Module):
             self.aux_head: Optional[nn.Module] = nn.Sequential(
                 nn.Linear(self.mis_dim, 128),
                 nn.GELU(),
-                nn.Dropout(c.dropout),
+                nn.Dropout(c.text_dropout),
                 nn.Linear(128, c.aux_dim),
             )
         else:
@@ -460,6 +485,23 @@ class DeBoilEDL(nn.Module):
         if trainable_only:
             return sum(p.numel() for p in self.parameters() if p.requires_grad)
         return sum(p.numel() for p in self.parameters())
+
+    def parameter_groups(self, base_lr: float, weight_decay: float = 1e-2) -> list[dict]:
+        """Higher weight decay & gentler LR on 1024-d text branch to prevent overfitting."""
+        text_params, other_params = [], []
+        for name, param in self.named_parameters():
+            if not param.requires_grad:
+                continue
+            if any(k in name for k in ("mda_adapter", "kam_adapter", "cross_attn", "mis_head", "aux_head")):
+                text_params.append(param)
+            else:
+                other_params.append(param)
+        groups = []
+        if text_params:
+            groups.append({"params": text_params, "lr": base_lr * 0.5, "weight_decay": max(weight_decay * 3.0, 3e-2)})
+        if other_params:
+            groups.append({"params": other_params, "lr": base_lr, "weight_decay": weight_decay})
+        return groups
 
     def forward(
         self,
@@ -497,7 +539,9 @@ class DeBoilEDL(nn.Module):
                 dim=-1,
             )
             logits_mis = self.mis_head(z_mis)
-            alpha_mis, b0_mis, b1_mis, u_mis = evidence_to_opinion(logits_mis)
+            alpha_mis, b0_mis, b1_mis, u_mis = evidence_to_opinion(
+                logits_mis, reliability=self.raw_tau_mis
+            )
             views_alpha.append(alpha_mis)
             views_b0.append(b0_mis)
             views_b1.append(b1_mis)
@@ -508,7 +552,9 @@ class DeBoilEDL(nn.Module):
         if c.use_fin_view and self.fin_encoder is not None and self.fin_head is not None:
             z_fin = self.fin_encoder(x_fin)
             logits_fin = self.fin_head(z_fin)
-            alpha_fin, b0_fin, b1_fin, u_fin = evidence_to_opinion(logits_fin)
+            alpha_fin, b0_fin, b1_fin, u_fin = evidence_to_opinion(
+                logits_fin, reliability=self.raw_tau_fin
+            )
             views_alpha.append(alpha_fin)
             views_b0.append(b0_fin)
             views_b1.append(b1_fin)
@@ -519,7 +565,9 @@ class DeBoilEDL(nn.Module):
         if c.use_gov_view and self.gov_encoder is not None and self.gov_head is not None:
             z_gov = self.gov_encoder(x_gov)
             logits_gov = self.gov_head(z_gov)
-            alpha_gov, b0_gov, b1_gov, u_gov = evidence_to_opinion(logits_gov)
+            alpha_gov, b0_gov, b1_gov, u_gov = evidence_to_opinion(
+                logits_gov, reliability=self.raw_tau_gov
+            )
             views_alpha.append(alpha_gov)
             views_b0.append(b0_gov)
             views_b1.append(b1_gov)
@@ -539,8 +587,10 @@ class DeBoilEDL(nn.Module):
                 views_b0, views_b1, views_u, eps=eps
             )
 
-        # Base projected probability P_hat = b1_fused + 0.5 * u_fused
-        base_prob = (b1_fused + 0.5 * u_fused).clamp(min=eps, max=1.0 - eps)
+        # Subjective Logic projected probability with empirical base rate `a`:
+        # E(p) = b1_fused + a * u_fused (Josang, 2016)
+        base_rate_a = torch.sigmoid(self.raw_base_rate.float())
+        base_prob = (b1_fused + base_rate_a * u_fused).clamp(min=eps, max=1.0 - eps)
         base_logit = torch.logit(base_prob, eps=eps)
 
         # --- Monotonic Directional Audit Conflict Gate ---
@@ -575,6 +625,7 @@ class DeBoilEDL(nn.Module):
             "b1_fused": b1_fused,
             "u_fused": u_fused,
             "k_total": k_total,
+            "base_rate": base_rate_a,
             "conflict_vec": c_vec,
             "conflict_weights": w_c,
             "aux_logits": aux_logits,
@@ -592,7 +643,7 @@ def _dirichlet_kl_div(alpha_tilde: torch.Tensor) -> torch.Tensor:
     alpha_tilde = alpha_tilde.float().clamp(min=1.0)
     ones = torch.ones_like(alpha_tilde)
     sum_alpha = alpha_tilde.sum(dim=-1)
-    sum_ones = ones.sum(dim=-1)  # 2.0
+    sum_ones = ones.sum(dim=-1)
     kl = (
         torch.lgamma(sum_alpha)
         - torch.lgamma(sum_ones)
@@ -606,17 +657,19 @@ def _dirichlet_kl_div(alpha_tilde: torch.Tensor) -> torch.Tensor:
 
 
 class DeBoilEDLLoss(nn.Module):
-    """Class-weighted Dirichlet Bayes risk + annealed KL + train-only CRID BCE loss."""
+    """Calibrated BCE + Dirichlet Bayes risk + annealed KL + train-only CRID BCE loss."""
 
     def __init__(
         self,
         pos_weight: float = 1.0,
-        kl_lambda: float = 0.05,
-        kl_anneal_epochs: int = 10,
-        aux_gamma: float = 0.2,
+        edl_weight: float = 0.35,
+        kl_lambda: float = 0.08,
+        kl_anneal_epochs: int = 8,
+        aux_gamma: float = 0.15,
     ) -> None:
         super().__init__()
         self.pos_weight = float(pos_weight)
+        self.edl_weight = float(edl_weight)
         self.kl_lambda = float(kl_lambda)
         self.kl_anneal_epochs = max(1, int(kl_anneal_epochs))
         self.aux_gamma = float(aux_gamma)
@@ -633,16 +686,15 @@ class DeBoilEDLLoss(nn.Module):
         logit = outputs["logit"].float()  # type: ignore[union-attr]
         views_alpha = outputs["views_alpha"] or []
 
-        # Sample weights for class imbalance
         sample_w = torch.where(y > 0.5, self.pos_weight, 1.0)
 
-        # 1. Weighted BCE on final calibrated conflict-gated logit
+        # 1. Calibrated BCE on final conflict-gated logit
         bce_loss = (
             F.binary_cross_entropy_with_logits(logit, y, reduction="none") * sample_w
         ).mean()
 
-        # 2. Per-view Dirichlet Bayes risk (expected MSE) + KL divergence on misleading evidence
-        y_oh = torch.stack([1.0 - y, y], dim=-1)  # [B, 2]
+        # 2. Per-view Dirichlet Bayes risk + KL regularization on misleading evidence
+        y_oh = torch.stack([1.0 - y, y], dim=-1)
         edl_risk_sum = torch.zeros((), dtype=torch.float32, device=y.device)
         kl_sum = torch.zeros((), dtype=torch.float32, device=y.device)
         if len(views_alpha) > 0:
@@ -683,7 +735,7 @@ class DeBoilEDLLoss(nn.Module):
                 y_inq_aux[mask].float(),
             )
 
-        total = bce_loss + edl_risk + kl_term + self.aux_gamma * aux_loss
+        total = bce_loss + self.edl_weight * edl_risk + kl_term + self.aux_gamma * aux_loss
         return {
             "total": total,
             "bce": bce_loss.detach(),
