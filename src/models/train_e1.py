@@ -309,7 +309,9 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--ablation", type=str, default="full", choices=list(ABLATION_CHOICES))
     p.add_argument("--use-refit-2024-labels", action="store_true")
     p.add_argument("--pos-weight", type=float, default=1.5, help="Positive class weight in BCE/EDL loss (mild to preserve calibration).")
-    p.add_argument("--edl-weight", type=float, default=0.35, help="Weight on per-view Dirichlet Bayes risk.")
+    p.add_argument("--edl-weight", type=float, default=0.30, help="Weight on per-view Dirichlet Bayes risk.")
+    p.add_argument("--rank-weight", type=float, default=0.25, help="Weight on pairwise top-push ranking loss.")
+    p.add_argument("--top-k-avg", type=int, default=3, help="Average weights of top-k Val PR-AUC epochs (1 disables averaging).")
     p.add_argument("--no-val-calibrate", action="store_true", help="Disable Val-only Platt temperature calibration.")
     p.add_argument("--run-baselines", action="store_true")
     p.add_argument("--smoke-test", action="store_true", help="Run fast 2-epoch smoke test on a subset.")
@@ -417,6 +419,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     criterion = DeBoilEDLLoss(
         pos_weight=args.pos_weight,
         edl_weight=args.edl_weight,
+        rank_weight=args.rank_weight,
         kl_lambda=args.kl_lambda,
         kl_anneal_epochs=max(1, min(8, args.epochs)),
         aux_gamma=args.aux_gamma if cfg.use_crid_aux_head else 0.0,
@@ -428,7 +431,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     scaler = torch.amp.GradScaler("cuda", enabled=(args.amp and device.type == "cuda"))
 
     best_val_pr_auc = -1.0
-    best_state: Optional[Dict[str, Any]] = None
+    top_k_states: List[Tuple[float, Dict[str, Any]]] = []
     best_threshold = 0.5
     bad_epochs = 0
     epoch_times: List[float] = []
@@ -506,10 +509,17 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"val_ECE={val_m['ece']:.4f} | time={ep_time:.2f}s | mem={_memory_stats_mb(device):.1f}MB"
         )
 
+        # Maintain top-k Val PR-AUC checkpoints on CPU for weight averaging
+        k_keep = max(1, int(args.top_k_avg))
+        if len(top_k_states) < k_keep or val_m["pr_auc"] > top_k_states[-1][0]:
+            cpu_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            top_k_states.append((float(val_m["pr_auc"]), cpu_state))
+            top_k_states.sort(key=lambda item: item[0], reverse=True)
+            top_k_states = top_k_states[:k_keep]
+
         if val_m["pr_auc"] > best_val_pr_auc:
             best_val_pr_auc = val_m["pr_auc"]
             best_threshold = val_th
-            best_state = copy.deepcopy(model.state_dict())
             bad_epochs = 0
         else:
             bad_epochs += 1
@@ -517,8 +527,21 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(f"[INFO] Early stopping triggered at epoch {epoch}.")
                 break
 
-    if best_state is not None:
-        model.load_state_dict(best_state)
+    if top_k_states:
+        if len(top_k_states) == 1:
+            model.load_state_dict(top_k_states[0][1])
+        else:
+            avg_state: Dict[str, Any] = {}
+            keys = list(top_k_states[0][1].keys())
+            for k in keys:
+                t0 = top_k_states[0][1][k]
+                if t0.is_floating_point():
+                    avg_state[k] = sum(st[k].float() for _, st in top_k_states) / float(len(top_k_states))
+                    avg_state[k] = avg_state[k].to(t0.dtype)
+                else:
+                    avg_state[k] = t0
+            model.load_state_dict(avg_state)
+            print(f"[INFO] Loaded top-{len(top_k_states)} Val PR-AUC averaged checkpoint.")
 
     # Physically strip train-only CRID auxiliary head BEFORE final Val/Test inference
     model.strip_aux_head()
