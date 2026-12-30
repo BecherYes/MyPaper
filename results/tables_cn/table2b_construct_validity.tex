@@ -1,0 +1,32 @@
+\begin{table}[htbp]
+\centering
+\small
+\caption{表2 Panel B：“言审背离度（Div\_MK）”的构念有效性与增量效度检验}
+\label{tab:table2b_construct_validity}
+\begin{tabular}{lcccccc}
+\toprule
+变量 & (1) Div\_MK~AbTone & (2) Div\_MK~KAM\_Len & (3) Div\_MK~事务所受罚 & (4) Div\_MK~AbFee & (5) Inq\_Flag(全17-24) & (6) 增量效度: AuditFail \\
+\midrule
+Div\_MK &  &  &  &  & -0.0104*** & 0.0106* \\
+ &  &  &  &  & (-4.47) & (1.76) \\
+Div\_MK\_Direct &  &  &  &  &  & -0.0022 \\
+ &  &  &  &  &  & (-0.36) \\
+AbTone\_MDA & 0.4543*** & 0.4543*** & 0.5089*** & 0.5066*** & -0.1354*** & -0.0270 \\
+ & (4.87) & (4.87) & (5.68) & (5.65) & (-4.36) & (-0.75) \\
+KAM\_Len & -0.0999** & -0.0999** & -0.1299*** & -0.1277*** & 0.0012 & 0.0334** \\
+ & (-2.31) & (-2.31) & (-3.61) & (-3.54) & (0.09) & (2.00) \\
+AuditFirm\_Sanction &  &  & 0.0381*** &  &  &  \\
+ &  &  & (2.80) &  &  &  \\
+AbFee &  &  &  & -0.1137*** &  &  \\
+ &  &  &  & (-4.52) &  &  \\
+TFIDF\_Sim & -3.3803*** & -3.3803*** & -3.2373*** & -3.2442*** & 0.0676 & 0.1234* \\
+ & (-17.74) & (-17.74) & (-19.36) & (-19.40) & (1.09) & (1.75) \\
+其余基准控制变量 & Yes & Yes & Yes & Yes & Yes & Yes \\
+Firm + Year FE & Yes & Yes & No & No & Yes & Yes \\
+Industry × Year FE & No & No & Yes & Yes & No & No \\
+观测值 (N) & 29,941 & 29,941 & 30,269 & 30,269 & 29,941 & 29,941 \\
+Adj. R2 / Pseudo R2 & 0.4122 & 0.4122 & 0.0355 & 0.0352 & 0.2625 & 0.3245 \\
+\bottomrule
+\end{tabular}
+\begin{tablenotes}\footnotesize\item 注：列(1)–(4)检验 Div\_MK 与管理层异常乐观语调（AbTone\_MDA）、KAM 实质篇幅（KAM\_Len）、受证监会处罚事务所（AuditFirm\_Sanction）及异常审计费用（AbFee）的构念一致性；列(5)使用补齐 2024 年记录后的年报问询函指标检验；列(6)在同时纳入未去模板直接语义背离度（Div\_MK\_Direct）与传统词频相似度（TFIDF\_Sim）后检验正交去模板的增量解释力；括号内为公司聚类稳健 t 值。\end{tablenotes}
+\end{table}

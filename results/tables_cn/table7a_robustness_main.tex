@@ -1,0 +1,29 @@
+\begin{table}[htbp]
+\centering
+\small
+\caption{表7 Panel A：稳健性检验（纳入非标全样本、替换核心测度口径与剔除特殊年份）}
+\label{tab:table7a_robustness_main}
+\begin{tabular}{lccccccc}
+\toprule
+变量 & (1) 含非标全样本: AuditFail & (2) 含非标全样本: Fail\_Viol & (3) 未标准化 RawDiv & (4) 单向前向 Div\_MK\_Fwd & (5) 单向后向 Div\_MK\_Bwd & (6) 滞后 t-1 同群锚点 & (7) 剔除2020疫情年 \\
+\midrule
+Div\_MK & 0.0088*** & 0.0079*** &  &  &  &  & 0.0082*** \\
+ & (3.36) & (3.17) &  &  &  &  & (2.96) \\
+RawDiv &  &  & 0.0962*** &  &  &  &  \\
+ &  &  & (2.89) &  &  &  &  \\
+Div\_MK\_Fwd &  &  &  & 0.0075*** &  &  &  \\
+ &  &  &  & (2.82) &  &  &  \\
+Div\_MK\_Bwd &  &  &  &  & 0.0087*** &  &  \\
+ &  &  &  &  & (3.35) &  &  \\
+Div\_MK\_lagpeer &  &  &  &  &  & 0.0069*** &  \\
+ &  &  &  &  &  & (2.59) &  \\
+opinion\_code & 0.0972*** & 0.0906*** &  &  &  &  &  \\
+ & (5.88) & (5.44) &  &  &  &  &  \\
+基准控制变量 & Yes & Yes & Yes & Yes & Yes & Yes & Yes \\
+Firm + Year FE & Yes & Yes & Yes & Yes & Yes & Yes & Yes \\
+观测值 (N) & 30,413 & 30,413 & 29,948 & 29,941 & 29,941 & 27,062 & 26,647 \\
+Adj. R2 / Pseudo R2 & 0.3425 & 0.3591 & 0.3245 & 0.3244 & 0.3245 & 0.3409 & 0.3152 \\
+\bottomrule
+\end{tabular}
+\begin{tablenotes}\footnotesize\item 注：列(1)–(2)纳入非标准审计意见并控制意见类型编码（opinion\_code）；列(3)–(6)分别以未行业标准化 RawDiv、单向前向背离 Div\_MK\_Fwd、单向后向背离 Div\_MK\_Bwd 及严格 t-1 滞后同群锚点 Div\_MK\_lagpeer 替换核心自变量；括号内为公司聚类稳健 t 值。\end{tablenotes}
+\end{table}

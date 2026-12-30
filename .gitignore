@@ -8,6 +8,7 @@ data
 *.xlsx
 *.xls
 *.parquet
+*.dta
 *.feather
 *.pkl
 *.pickle
@@ -79,5 +80,6 @@ paper/build/
 # ==========================================
 .DS_Store
 Thumbs.db
+~$*
 .vscode/
 .idea/
