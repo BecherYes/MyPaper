@@ -1,9 +1,10 @@
 % Verified BibTeX entries only.
 % RULE: Every entry MUST have a verified DOI or official publisher/archive URL.
-% All 52 entries below (23 core references from Module 4 + 29 verified
-% supporting references across ESWA, DSS, IJAIS, TAR, CAR, JAR, RAST, JAE,
-% TPAMI, AAAI, NeurIPS, ICML, ICLR, EMNLP, ACL, and Information Sciences)
-% have been verified against authoritative scholarly indices.
+% All 58 entries below (23 core references from Module 4 + 29 verified
+% supporting references + 6 methodological, tabular-DL, and statistical-testing
+% references across ESWA, DSS, IJAIS, TAR, CAR, JAR, RAST, JAE, Biometrics,
+% TPAMI, IEEE SPL, WWW, KDD, AAAI, NeurIPS, ICML, ICLR, EMNLP, ACL, and
+% Information Sciences) have been verified against authoritative scholarly indices.
 
 % ============================================================================
 % 1. Financial Misstatement & Fraud Detection
@@ -561,4 +562,72 @@
   archivePrefix = {arXiv},
   primaryClass  = {cs.LG},
   url           = {https://arxiv.org/abs/2606.15640}
+}
+
+% ============================================================================
+% 4. Tabular Deep Learning, Gradient Boosting & Statistical Testing Methods
+% ============================================================================
+
+@article{delong1988comparing,
+  author  = {DeLong, Elizabeth R. and DeLong, David M. and Clarke-Pearson, Daniel L.},
+  title   = {Comparing the areas under two or more correlated receiver operating characteristic curves: A nonparametric approach},
+  journal = {Biometrics},
+  year    = {1988},
+  volume  = {44},
+  number  = {3},
+  pages   = {837--845},
+  doi     = {10.2307/2531595}
+}
+
+@article{sun2014fast,
+  author  = {Sun, Xu and Xu, Weichao},
+  title   = {Fast implementation of {DeLong's} algorithm for comparing the areas under correlated receiver operating characteristic curves},
+  journal = {IEEE Signal Processing Letters},
+  year    = {2014},
+  volume  = {21},
+  number  = {11},
+  pages   = {1389--1393},
+  doi     = {10.1109/LSP.2014.2337312}
+}
+
+@inproceedings{chen2016xgboost,
+  author    = {Chen, Tianqi and Guestrin, Carlos},
+  title     = {{XGBoost}: A scalable tree boosting system},
+  booktitle = {Proceedings of the 22nd ACM SIGKDD International Conference on Knowledge Discovery and Data Mining (KDD '16)},
+  year      = {2016},
+  pages     = {785--794},
+  publisher = {Association for Computing Machinery},
+  doi       = {10.1145/2939672.2939785}
+}
+
+@inproceedings{ke2017lightgbm,
+  author    = {Ke, Guolin and Meng, Qi and Finley, Thomas and Wang, Taifeng and Chen, Wei and Ma, Weidong and Ye, Qiwei and Liu, Tie-Yan},
+  title     = {{LightGBM}: A highly efficient gradient boosting decision tree},
+  booktitle = {Advances in Neural Information Processing Systems},
+  volume    = {30},
+  year      = {2017},
+  pages     = {3146--3154},
+  publisher = {Curran Associates, Inc.},
+  url       = {https://proceedings.neurips.cc/paper/2017/hash/6449f44a102fde848669bdd9eb6b76fa-Abstract.html}
+}
+
+@inproceedings{wang2021dcnv2,
+  author    = {Wang, Ruoxi and Shivanna, Rakesh and Cheng, Derek Z. and Jain, Sagar and Lin, Dong and Hong, Lichan and Chi, Ed H.},
+  title     = {{DCN V2}: Improved deep \& cross network and practical lessons for web-scale learning to rank systems},
+  booktitle = {Proceedings of the Web Conference 2021 (WWW '21)},
+  year      = {2021},
+  pages     = {1785--1797},
+  publisher = {Association for Computing Machinery},
+  doi       = {10.1145/3442381.3450078}
+}
+
+@inproceedings{gorishniy2022embeddings,
+  author    = {Gorishniy, Yury and Rubachev, Ivan and Babenko, Artem},
+  title     = {On embeddings for numerical features in tabular deep learning},
+  booktitle = {Advances in Neural Information Processing Systems},
+  volume    = {35},
+  year      = {2022},
+  pages     = {24991--25004},
+  publisher = {Curran Associates, Inc.},
+  doi       = {10.52202/068431-1812}
 }
