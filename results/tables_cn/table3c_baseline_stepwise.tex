@@ -1,0 +1,29 @@
+\begin{table}[htbp]
+\centering
+\small
+\caption{表3 Panel C：基准回归逐步纳入控制变量及正交去模板消融对比（Firm + Year FE）}
+\label{tab:table3c_baseline_stepwise}
+\begin{tabular}{lcccccc}
+\toprule
+变量 & (1) AuditFail (无控制) & (2) AuditFail (+财务治理) & (3) AuditFail (全控制) & (4) AuditFail (未去模板对照) & (5) Fail\_Viol (全控制) & (6) Fail\_Viol (未去模板对照) \\
+\midrule
+Div\_MK & 0.0061** & 0.0072*** & 0.0086*** &  & 0.0076*** &  \\
+ & (2.52) & (2.80) & (3.32) &  & (3.12) &  \\
+Div\_MK\_Direct &  &  &  & 0.0074*** &  & 0.0069*** \\
+ &  &  &  & (2.76) &  & (2.70) \\
+AbTone\_MDA &  &  & -0.0270 & -0.0261 & -0.0168 & -0.0161 \\
+ &  &  & (-0.75) & (-0.72) & (-0.49) & (-0.47) \\
+TFIDF\_Sim &  &  & 0.1272* & 0.1323* & 0.1452** & 0.1513** \\
+ &  &  & (1.83) & (1.88) & (2.22) & (2.30) \\
+KAM\_Num &  &  & -0.0070 & -0.0068 & -0.0060 & -0.0058 \\
+ &  &  & (-0.72) & (-0.70) & (-0.66) & (-0.64) \\
+KAM\_Len &  &  & 0.0335** & 0.0333** & 0.0260* & 0.0259* \\
+ &  &  & (2.00) & (1.99) & (1.66) & (1.65) \\
+财务与治理控制 & No & Yes & Yes & Yes & Yes & Yes \\
+Firm + Year FE & Yes & Yes & Yes & Yes & Yes & Yes \\
+观测值 (N) & 32,672 & 29,941 & 29,941 & 29,941 & 29,941 & 29,941 \\
+Adj. R2 / Pseudo R2 & 0.3152 & 0.3240 & 0.3245 & 0.3244 & 0.3411 & 0.3410 \\
+\bottomrule
+\end{tabular}
+\begin{tablenotes}\footnotesize\item 注：对比列(3)与列(4)、列(5)与列(6)可见，经同群模板正交解耦的 Div\_MK 在系数稳健性与 t 统计量上均显著优于未去模板直接 BGE-M3 语义背离度（Div\_MK\_Direct）与传统词频相似度（TFIDF\_Sim）。\end{tablenotes}
+\end{table}

@@ -1,0 +1,25 @@
+\begin{table}[htbp]
+\centering
+\small
+\caption{表7 Panel B：高维联合固定效应、剔除右删失年份、替代因变量及 v1.0 自复制解耦对比检验}
+\label{tab:table7b_robustness_hdfe_diag}
+\begin{tabular}{lccccc}
+\toprule
+变量 & (1) Firm+Ind×Yr: AuditFail & (2) Firm+Ind×Yr: Fail\_Viol & (3) 剔2024右删失: AuditFail & (4) 重述调减盈余幅度 & (5) v1.0口径(+自复制控制): Fail\_Viol \\
+\midrule
+Div\_MK & 0.0080*** & 0.0071*** & 0.0099*** & 0.0010 &  \\
+ & (3.10) & (2.91) & (3.13) & (0.16) &  \\
+Div\_MK\_v1 &  &  &  &  & 0.0068** \\
+ &  &  &  &  & (2.22) \\
+Rho\_Self\_Mean &  &  &  &  & -0.0228* \\
+ &  &  &  &  & (-1.85) \\
+基准控制变量 & Yes & Yes & Yes & Yes & Yes \\
+Firm FE & Yes & Yes & Yes & Yes & No \\
+Year FE & No & No & Yes & Yes & No \\
+Industry × Year FE & Yes & Yes & No & No & Yes \\
+观测值 (N) & 29,941 & 29,941 & 24,874 & 29,941 & 30,269 \\
+Adj. R2 / Pseudo R2 & 0.3288 & 0.3444 & 0.3514 & 0.1807 & 0.0596 \\
+\bottomrule
+\end{tabular}
+\begin{tablenotes}\footnotesize\item 注：列(5)透明对比初始含跨期自复制投影的 v1.0 口径（Div\_MK\_v1），在控制自复制能量占比 Rho\_Self\_Mean 后亦显著为正，印证剔除自复制范数坍缩混淆的必要性；括号内为公司聚类稳健 t 值。\end{tablenotes}
+\end{table}
