@@ -37,6 +37,7 @@ import matplotlib.ticker as mtick
 from src.evaluation.metrics import (
     average_precision_score_np,
     expected_calibration_error,
+    recall_at_top_pct,
     triage_quadrant_summary,
 )
 from src.explainability.evidence_card import (
@@ -56,12 +57,93 @@ except ImportError:
 
 # Publication palette (Colorblind-safe Okabe-Ito / Nature-inspired)
 PALETTE = {
-    "DeBoil-EDL": "#C0392B",   # Deep Crimson (Ours)
-    "XGBoost": "#1F77B4",      # Steel Blue
-    "Logistic": "#2CA02C",     # Forest Green
-    "LightGBM": "#E67E22",     # Warm Orange
-    "Random": "#7F8C8D",       # Slate Gray
+    "DeBoil-EDL": "#C0392B",       # Deep Crimson (Ours)
+    "XGBoost": "#1F77B4",          # Steel Blue
+    "XGBoost + Platt": "#008B8B",  # Dark Teal
+    "Cross-Attn MM": "#8E44AD",    # Royal Purple
+    "UMAR-Dempster": "#D35400",    # Burnt Orange
+    "Concat-MLP": "#16A085",       # Emerald
+    "Logistic": "#2CA02C",         # Forest Green
+    "LightGBM": "#E67E22",         # Warm Orange
+    "Random": "#7F8C8D",           # Slate Gray
 }
+
+LINESTYLES = {
+    "DeBoil-EDL": "-",
+    "XGBoost": "--",
+    "XGBoost + Platt": "-.",
+    "Cross-Attn MM": "--",
+    "UMAR-Dempster": "-.",
+    "Concat-MLP": (0, (3, 1, 1, 1)),
+    "Logistic": ":",
+    "LightGBM": (0, (5, 2)),
+}
+
+MARKERS = {
+    "DeBoil-EDL": "o",
+    "XGBoost": "s",
+    "XGBoost + Platt": "^",
+    "Cross-Attn MM": "D",
+    "UMAR-Dempster": "v",
+    "Concat-MLP": "P",
+    "Logistic": "x",
+    "LightGBM": "h",
+}
+
+
+def _no_grad_if_torch(fn):
+    return torch.no_grad()(fn) if _HAS_TORCH else fn
+
+
+def select_figure2_models(
+    cache: Any,
+    y_true: np.ndarray,
+) -> Dict[str, np.ndarray]:
+    """Curate Figure 2 curves from `e1_test_predictions_v3.npz` without legend overcrowding.
+
+    Always includes `DeBoil-EDL`, `XGBoost`, `XGBoost + Platt` (if present), and the
+    strongest multimodal baselines (`Cross-Attn MM`, `UMAR-Dempster`, plus `Concat-MLP`
+    whenever it outperforms either or fewer multimodal models are cached).
+    """
+    keys = set(cache.files) if hasattr(cache, "files") else set(cache.keys())
+    model_probs: Dict[str, np.ndarray] = {
+        "DeBoil-EDL": np.asarray(cache["deboil_prob_ens"], dtype=np.float64)
+    }
+
+    for raw_k, disp in (("XGBoost", "XGBoost"), ("XGBoostPlatt", "XGBoost + Platt")):
+        ckey = f"prob_{raw_k}_ens"
+        if ckey in keys:
+            model_probs[disp] = np.asarray(cache[ckey], dtype=np.float64)
+
+    mm_candidates = [
+        ("CrossAttnMM", "Cross-Attn MM"),
+        ("UMARStyleDempster", "UMAR-Dempster"),
+        ("ConcatMLP", "Concat-MLP"),
+    ]
+    mm_present: Dict[str, Tuple[np.ndarray, float]] = {}
+    for raw_k, disp in mm_candidates:
+        ckey = f"prob_{raw_k}_ens"
+        if ckey in keys:
+            arr = np.asarray(cache[ckey], dtype=np.float64)
+            mm_present[disp] = (arr, average_precision_score_np(y_true, arr))
+
+    for disp in ("Cross-Attn MM", "UMAR-Dempster"):
+        if disp in mm_present:
+            model_probs[disp] = mm_present[disp][0]
+
+    if "Concat-MLP" in mm_present:
+        concat_ap = mm_present["Concat-MLP"][1]
+        other_aps = [mm_present[d][1] for d in ("Cross-Attn MM", "UMAR-Dempster") if d in mm_present]
+        if len(other_aps) < 2 or concat_ap >= min(other_aps):
+            model_probs["Concat-MLP"] = mm_present["Concat-MLP"][0]
+
+    # Add Logistic / LightGBM when budget allows (preserves backward compatibility on legacy caches)
+    if "prob_Logistic_ens" in keys and len(model_probs) < 6:
+        model_probs["Logistic"] = np.asarray(cache["prob_Logistic_ens"], dtype=np.float64)
+    if "prob_LightGBM_ens" in keys and len(model_probs) < 6:
+        model_probs["LightGBM"] = np.asarray(cache["prob_LightGBM_ens"], dtype=np.float64)
+
+    return model_probs
 
 
 def _configure_matplotlib() -> None:
@@ -105,26 +187,40 @@ def plot_figure2(
     model_probs: Dict[str, np.ndarray],
     out_dir: Path,
 ) -> None:
-    fig, axes = plt.subplots(1, 3, figsize=(16.0, 4.7))
+    fig, axes = plt.subplots(1, 3, figsize=(16.8, 5.0))
     n = len(y_true)
     n_pos = float(y_true.sum())
     base_rate = float(y_true.mean())
+    leg_kwargs = dict(
+        frameon=True,
+        framealpha=0.93,
+        fontsize=8.0,
+        labelspacing=0.35,
+        handlelength=2.1,
+        borderpad=0.4,
+    )
 
     # --- Panel (a): Top-k% Audit Budget Lift Curve ---
     ax = axes[0]
-    pcts = np.linspace(0.01, 0.50, 100)
+    pcts = np.linspace(0.0, 0.50, 101)
+    max_recall_pct = 0.0
     for name, probs in model_probs.items():
         order = np.argsort(-probs, kind="mergesort")
         y_sorted = y_true[order]
         cum_pos = np.cumsum(y_sorted)
-        recalls = [cum_pos[max(0, int(math.ceil(n * p)) - 1)] / max(n_pos, 1.0) for p in pcts]
-        lw = 2.4 if name == "DeBoil-EDL" else 1.5
-        ls = "-" if name == "DeBoil-EDL" else "--"
-        zorder = 5 if name == "DeBoil-EDL" else 3
-        r10 = recalls[np.argmin(np.abs(pcts - 0.10))]
+        recalls = [
+            0.0 if p <= 0.0 else cum_pos[max(0, int(math.ceil(n * p)) - 1)] / max(n_pos, 1.0)
+            for p in pcts
+        ]
+        recalls_pct = np.asarray(recalls, dtype=np.float64) * 100.0
+        max_recall_pct = max(max_recall_pct, float(recalls_pct.max()))
+        lw = 2.4 if name == "DeBoil-EDL" else 1.55
+        ls = LINESTYLES.get(name, "--")
+        zorder = 6 if name == "DeBoil-EDL" else (4 if name == "XGBoost + Platt" else 3)
+        r10 = recall_at_top_pct(y_true, probs, 0.10)
         ax.plot(
             pcts * 100.0,
-            np.asarray(recalls) * 100.0,
+            recalls_pct,
             label=f"{name} (R@10%={r10*100:.1f}%)",
             color=PALETTE.get(name, "#34495E"),
             linewidth=lw,
@@ -138,8 +234,8 @@ def plot_figure2(
     ax.set_xlabel("Inspection Budget (% of Listed Firms Audited)")
     ax.set_ylabel("Cumulative Restatement Recall (%)")
     ax.set_xlim(0, 50)
-    ax.set_ylim(0, 75)
-    ax.legend(loc="lower right", frameon=True, framealpha=0.92)
+    ax.set_ylim(0, max(78.0, min(100.0, max_recall_pct * 1.06)))
+    ax.legend(loc="lower right", **leg_kwargs)
 
     # --- Panel (b): Precision-Recall Curve ---
     ax = axes[1]
@@ -154,9 +250,9 @@ def plot_figure2(
         step = max(1, n // 400)
         idx = np.unique(np.concatenate([np.arange(0, n, step), [n - 1]]))
         ap = average_precision_score_np(y_true, probs)
-        lw = 2.4 if name == "DeBoil-EDL" else 1.5
-        ls = "-" if name == "DeBoil-EDL" else "--"
-        zorder = 5 if name == "DeBoil-EDL" else 3
+        lw = 2.4 if name == "DeBoil-EDL" else 1.55
+        ls = LINESTYLES.get(name, "--")
+        zorder = 6 if name == "DeBoil-EDL" else (4 if name == "XGBoost + Platt" else 3)
         ax.plot(
             rec[idx],
             prec[idx],
@@ -177,8 +273,8 @@ def plot_figure2(
     ax.set_xlabel("Recall (Sensitivity)")
     ax.set_ylabel("Precision")
     ax.set_xlim(0.0, 1.0)
-    ax.set_ylim(0.0, 0.72)
-    ax.legend(loc="upper right", frameon=True, framealpha=0.92)
+    ax.set_ylim(0.0, 0.78)
+    ax.legend(loc="upper right", **leg_kwargs)
 
     # --- Panel (c): Calibration Reliability Diagram ---
     ax = axes[2]
@@ -195,15 +291,17 @@ def plot_figure2(
                 bin_accs.append(float(y_true[mask].mean()))
         ece = expected_calibration_error(y_true, probs, n_bins=15)
         lw = 2.4 if name == "DeBoil-EDL" else 1.5
-        marker = "o" if name == "DeBoil-EDL" else "s"
-        ms = 5.5 if name == "DeBoil-EDL" else 4.0
-        zorder = 5 if name == "DeBoil-EDL" else 3
+        ls = LINESTYLES.get(name, "-")
+        marker = MARKERS.get(name, "s")
+        ms = 5.4 if name == "DeBoil-EDL" else 4.0
+        zorder = 6 if name == "DeBoil-EDL" else (4 if name == "XGBoost + Platt" else 3)
         ax.plot(
             bin_confs,
             bin_accs,
             marker=marker,
             markersize=ms,
             linewidth=lw,
+            linestyle=ls,
             color=PALETTE.get(name, "#34495E"),
             label=f"{name} (ECE={ece:.4f})",
             zorder=zorder,
@@ -212,10 +310,10 @@ def plot_figure2(
     ax.set_xlabel("Mean Predicted Restatement Probability")
     ax.set_ylabel("Observed Restatement Frequency")
     ax.set_xlim(0.0, 1.0)
-    ax.set_ylim(0.0, 0.75)
-    ax.legend(loc="upper left", frameon=True, framealpha=0.92)
+    ax.set_ylim(0.0, 0.85)
+    ax.legend(loc="upper left", **leg_kwargs)
 
-    fig.tight_layout(w_pad=2.2)
+    fig.tight_layout(w_pad=2.4)
     _save_fig(fig, out_dir / "fig2_lift_pr_calibration")
 
 
@@ -223,12 +321,12 @@ def plot_figure2(
 # Figure 3: Triage Quadrants + Exact 4-Cluster Group Shapley Attribution
 # ---------------------------------------------------------------------------
 
-@torch.no_grad()
+@_no_grad_if_torch
 def compute_exact_group_shapley(
     bundle: Dict[str, Any],
     te_idx: np.ndarray,
     ckpt_path: Path,
-    device: torch.device,
+    device: "torch.device",
     use_amp: bool = True,
     max_samples: int = 1024,
 ) -> Dict[str, float]:
@@ -563,12 +661,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     y_te = cache["y_test"].astype(np.float64)
     te_idx = cache["test_row_idx"].astype(np.int64)
 
-    # 1) Figure 2: Lift + PR + Calibration
-    model_probs: Dict[str, np.ndarray] = {"DeBoil-EDL": cache["deboil_prob_ens"].astype(np.float64)}
-    for bname in ("XGBoost", "Logistic", "LightGBM"):
-        key = f"prob_{bname}_ens"
-        if key in cache:
-            model_probs[bname] = cache[key].astype(np.float64)
+    # 1) Figure 2: Lift + PR + Calibration (with XGBoost + Platt & strongest multimodal baselines)
+    model_probs = select_figure2_models(cache, y_te)
     plot_figure2(y_te, model_probs, out_dir=fig_dir)
 
     # Load bundle for Group SHAP & Evidence Cards

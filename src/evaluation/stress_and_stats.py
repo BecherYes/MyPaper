@@ -3,12 +3,15 @@
 Features:
 - Zero-retrain inference from `checkpoints_v3/ckpt_e1_full_seed42..46.pt` on the
   2023-2024 A-Share test set (with `strip_aux_head()` + saved Val Platt calibration).
+- Zero-retrain loading of incremental extra-baseline prediction caches
+  (`extra_baselines_preds_seed{seed}.npz`: `XGBoostPlatt`, `ConcatMLP`, `CrossAttnMM`,
+  `UMARStyleDempster`, plus `u_demp` / `k_demp`).
 - Subgroup stress tests:
     1. All Test (2023-2024)
     2. Standard Unqualified Opinion (`clean_opinion == 1`) hidden restatement blind test
     3. First-Time Offenders (`is_first_time_offender == 1`)
     4. Year 2023 & Year 2024 cohort breakdown
-- Statistical significance tests (DeBoil-EDL vs. XGBoost / Logistic / LightGBM):
+- Statistical significance tests (DeBoil-EDL vs. Tabular & Multimodal Baselines):
     - Paired Bootstrap test for PR-AUC (two-sided p-value + 95% CI)
     - Exact Fast DeLong test (Sun & Xu, 2014) for AUROC (z-stat + two-sided p-value)
 - Exports:
@@ -34,16 +37,18 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-import torch
-from torch.utils.data import DataLoader
-
 from src.evaluation.metrics import (
     average_precision_score_np,
     compute_all_metrics,
     find_best_f1_threshold,
     roc_auc_score_np,
 )
-from src.models.baselines import LightGBMBaseline, LogisticBaseline, XGBoostBaseline
+from src.models.baselines import (
+    LightGBMBaseline,
+    LogisticBaseline,
+    XGBoostBaseline,
+    XGBoostPlatt,
+)
 from src.models.data_loader import (
     E1Dataset,
     get_partition_indices,
@@ -51,13 +56,77 @@ from src.models.data_loader import (
     load_shared_bundle,
     verify_data_contract,
 )
-from src.models.deboil_edl import DeBoilEDL, DeBoilEDLConfig
-from src.models.train_e1 import (
-    _get_autocast_context,
-    apply_platt_calibration,
-    resolve_device,
-    set_seed,
+from src.models.train_e1 import apply_platt_calibration, set_seed
+
+try:
+    import torch
+    from torch.utils.data import DataLoader
+    from src.models.deboil_edl import DeBoilEDL, DeBoilEDLConfig
+    from src.models.train_e1 import _get_autocast_context, resolve_device
+    _HAS_TORCH = True
+except ImportError:  # pragma: no cover
+    torch = None  # type: ignore[assignment]
+    DataLoader = None  # type: ignore[assignment]
+    DeBoilEDL = None  # type: ignore[assignment]
+    DeBoilEDLConfig = None  # type: ignore[assignment]
+    _get_autocast_context = None  # type: ignore[assignment]
+    resolve_device = None  # type: ignore[assignment]
+    _HAS_TORCH = False
+
+
+EXTRA_BASELINE_MODELS: Tuple[str, ...] = (
+    "XGBoostPlatt",
+    "ConcatMLP",
+    "CrossAttnMM",
+    "UMARStyleDempster",
 )
+
+STRESS_MODEL_ORDER: Tuple[str, ...] = (
+    "DeBoil-EDL",
+    "XGBoost",
+    "XGBoostPlatt",
+    "CrossAttnMM",
+    "UMARStyleDempster",
+    "ConcatMLP",
+    "Logistic",
+    "LightGBM",
+)
+
+SIG_BASELINE_ORDER: Tuple[str, ...] = (
+    "XGBoost",
+    "XGBoostPlatt",
+    "Logistic",
+    "LightGBM",
+    "ConcatMLP",
+    "CrossAttnMM",
+    "UMARStyleDempster",
+)
+
+MODEL_DISPLAY_PLAIN: Dict[str, str] = {
+    "DeBoil-EDL": "DeBoil-EDL",
+    "XGBoost": "XGBoost",
+    "XGBoostPlatt": "XGBoost + Platt",
+    "ConcatMLP": "Concat-MLP",
+    "CrossAttnMM": "Cross-Attn MM",
+    "UMARStyleDempster": "UMAR-Dempster",
+    "Logistic": "Logistic",
+    "LightGBM": "LightGBM",
+}
+
+MODEL_DISPLAY_TEX: Dict[str, str] = {
+    "DeBoil-EDL": r"\textbf{DeBoil-EDL}",
+    "XGBoost": "XGBoost",
+    "XGBoostPlatt": "XGBoost + Platt",
+    "ConcatMLP": "Concat-MLP",
+    "CrossAttnMM": "Cross-Attn MM",
+    "UMARStyleDempster": "UMAR-Dempster",
+    "Logistic": "Logistic",
+    "LightGBM": "LightGBM",
+}
+
+
+def _no_grad_if_torch(fn):
+    return torch.no_grad()(fn) if _HAS_TORCH else fn
 
 
 # ---------------------------------------------------------------------------
@@ -217,11 +286,11 @@ def _p_stars(p: float) -> str:
 # Zero-Retrain Checkpoint Inference
 # ---------------------------------------------------------------------------
 
-@torch.no_grad()
+@_no_grad_if_torch
 def infer_deboil_checkpoint(
     ckpt_path: Path,
-    loader: DataLoader,
-    device: torch.device,
+    loader: "DataLoader",
+    device: "torch.device",
     use_amp: bool = True,
 ) -> Dict[str, Any]:
     """Load a saved DeBoil-EDL v3 checkpoint and run zero-retrain detailed inference."""
@@ -329,6 +398,8 @@ def fit_tabular_baseline_probs(
     ):
         probs_seeds: List[np.ndarray] = []
         ths: List[float] = []
+        platt_probs: List[np.ndarray] = []
+        platt_ths: List[float] = []
         try:
             for s in seeds:
                 set_seed(s)
@@ -341,13 +412,100 @@ def fit_tabular_baseline_probs(
                 p_te = clf.predict_proba(x_te)
                 ths.append(find_best_f1_threshold(y_va, p_va))
                 probs_seeds.append(p_te)
+                if name == "XGBoost":
+                    xp = XGBoostPlatt(seed=s, base_model=clf).calibrate(x_va, y_va)
+                    pv_cal = xp.predict_proba(x_va)
+                    pt_cal = xp.predict_proba(x_te)
+                    platt_ths.append(find_best_f1_threshold(y_va, pv_cal))
+                    platt_probs.append(pt_cal)
             out[name] = {
                 "probs_seeds": np.stack(probs_seeds, axis=0),
                 "thresholds": ths,
             }
             print(f"[INFO] Fitted baseline {name} across {len(seeds)} seeds.")
+            if name == "XGBoost" and platt_probs:
+                out["XGBoostPlatt"] = {
+                    "probs_seeds": np.stack(platt_probs, axis=0),
+                    "thresholds": platt_ths,
+                }
+                print(f"[INFO] Calibrated fallback XGBoostPlatt across {len(seeds)} seeds.")
         except ImportError as exc:
             print(f"[WARN] Skipping baseline {name}: {exc}")
+    return out
+
+
+def load_extra_baseline_preds(
+    extra_pred_dir: Path,
+    seeds: Sequence[int],
+    expected_test_len: Optional[int] = None,
+    expected_test_row_idx: Optional[np.ndarray] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Load zero-retrain `extra_baselines_preds_seed{seed}.npz` caches across seeds."""
+    seed_caches: Dict[int, Dict[str, np.ndarray]] = {}
+    for s in seeds:
+        p = extra_pred_dir / f"extra_baselines_preds_seed{s}.npz"
+        if not p.exists():
+            continue
+        with np.load(p, allow_pickle=False) as data:
+            cache = {k: data[k] for k in data.files}
+        if expected_test_row_idx is not None and "test_row_idx" in cache:
+            if not np.array_equal(
+                np.asarray(cache["test_row_idx"], dtype=np.int64),
+                np.asarray(expected_test_row_idx, dtype=np.int64),
+            ):
+                raise ValueError(
+                    f"Test row index misalignment in {p}; refusing to mix mismatched test rows."
+                )
+        seed_caches[s] = cache
+
+    if not seed_caches:
+        return {}
+
+    out: Dict[str, Dict[str, Any]] = {}
+    for mname in EXTRA_BASELINE_MODELS:
+        prob_key = f"test_prob_{mname}"
+        th_key = f"threshold_{mname}"
+        if not all((s in seed_caches and prob_key in seed_caches[s]) for s in seeds):
+            present_seeds = [s for s in seeds if s in seed_caches and prob_key in seed_caches[s]]
+            if present_seeds:
+                print(
+                    f"[WARN] Extra baseline {mname} only present for seeds {present_seeds} "
+                    f"(expected {list(seeds)}); skipping incomplete model."
+                )
+            continue
+
+        probs_list: List[np.ndarray] = []
+        ths: List[float] = []
+        for s in seeds:
+            p_te = np.asarray(seed_caches[s][prob_key], dtype=np.float64).reshape(-1)
+            if not np.isfinite(p_te).all():
+                raise ValueError(f"Non-finite cached probabilities for {mname} seed {s} in {extra_pred_dir}")
+            if expected_test_len is not None and len(p_te) != expected_test_len:
+                raise ValueError(
+                    f"Length mismatch for {mname} seed {s}: got {len(p_te)}, expected {expected_test_len}"
+                )
+            probs_list.append(p_te)
+            ths.append(float(seed_caches[s][th_key]) if th_key in seed_caches[s] else 0.5)
+
+        entry: Dict[str, Any] = {
+            "probs_seeds": np.stack(probs_list, axis=0),
+            "thresholds": ths,
+        }
+        if mname == "UMARStyleDempster":
+            for extra_k, out_k in (
+                ("test_u_demp", "u_demp_seeds"),
+                ("test_k_demp", "k_demp_seeds"),
+                ("test_b0_demp", "b0_demp_seeds"),
+                ("test_b1_demp", "b1_demp_seeds"),
+            ):
+                if all(extra_k in seed_caches[s] for s in seeds):
+                    entry[out_k] = np.stack(
+                        [np.asarray(seed_caches[s][extra_k], dtype=np.float64).reshape(-1) for s in seeds],
+                        axis=0,
+                    )
+        out[mname] = entry
+        print(f"[INFO] Loaded cached extra baseline {mname} ({len(seeds)} seeds) from {extra_pred_dir}")
+
     return out
 
 
@@ -377,7 +535,8 @@ def _format_table4_outputs(rows: List[Dict[str, Any]], out_dir: Path) -> None:
         "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
     for r in rows:
-        model_disp = f"**{r['model']}**" if r["model"] == "DeBoil-EDL" else r["model"]
+        disp = MODEL_DISPLAY_PLAIN.get(r["model"], r["model"])
+        model_disp = f"**{disp}**" if r["model"] == "DeBoil-EDL" else disp
         n_str = f"{int(r['n_samples'])} ({int(r['n_positives'])}, {r['pos_rate']*100:.2f}%)"
         md_lines.append(
             f"| {r['subgroup_label']} | {model_disp} | {n_str} | "
@@ -386,11 +545,11 @@ def _format_table4_outputs(rows: List[Dict[str, Any]], out_dir: Path) -> None:
         )
     (out_dir / "table4_panelA_stress.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
 
-    # LaTeX
+    # LaTeX (clean descriptive caption without hardcoded `Table 4 (Panel A):` prefix)
     tex_lines = [
         r"\begin{table*}[t]",
         r"\centering",
-        r"\caption{Table 4 (Panel A): High-Stakes Subgroup Stress Tests on the A-Share Test Set (2023--2024; 5-Seed Mean $\pm$ SD, Zero-Retrain Inference).}",
+        r"\caption{High-Stakes Subgroup Stress Tests on the A-Share Test Set (2023--2024; 5-Seed Mean $\pm$ SD, Zero-Retrain Inference).}",
         r"\label{tab:stress_panelA}",
         r"\resizebox{\textwidth}{!}{%",
         r"\begin{tabular}{llcccccccc}",
@@ -405,7 +564,7 @@ def _format_table4_outputs(rows: List[Dict[str, Any]], out_dir: Path) -> None:
             tex_lines.append(r"\midrule")
         sg_cell = f"{sg} ({int(r['n_samples'])}/{int(r['n_positives'])})" if sg != prev_sg else ""
         prev_sg = sg
-        m_cell = r"\textbf{DeBoil-EDL}" if r["model"] == "DeBoil-EDL" else r["model"]
+        m_cell = MODEL_DISPLAY_TEX.get(r["model"], r["model"])
 
         def _pm(key: str, dec: int = 4) -> str:
             s = f"{r[key + '_mean']:.{dec}f} \\pm {r[key + '_std']:.{dec}f}"
@@ -420,6 +579,10 @@ def _format_table4_outputs(rows: List[Dict[str, Any]], out_dir: Path) -> None:
     (out_dir / "table4_panelA_stress.tex").write_text("\n".join(tex_lines) + "\n", encoding="utf-8")
 
 
+def _sig_tex_escape(sig: str) -> str:
+    return r"$\dagger$" if sig == "†" else sig
+
+
 def _format_sig_outputs(rows: List[Dict[str, Any]], out_dir: Path) -> None:
     _write_csv(rows, out_dir / "table2_significance.csv")
 
@@ -430,19 +593,26 @@ def _format_sig_outputs(rows: List[Dict[str, Any]], out_dir: Path) -> None:
         "| :--- | :--- | :---: | :---: | :---: | :---: | :---: |",
     ]
     for r in rows:
+        b_disp = MODEL_DISPLAY_PLAIN.get(r["baseline"], r["baseline"])
         md_lines.append(
-            f"| {r['eval_mode']} | {r['baseline']} | "
+            f"| {r['eval_mode']} | {b_disp} | "
             f"{r['delta_pr_auc']:+.4f} [{r['pr_auc_ci_low']:+.4f}, {r['pr_auc_ci_high']:+.4f}] | "
             f"{r['pr_auc_p_value']:.4f} ({r['pr_auc_sig']}) | "
             f"{r['delta_auroc']:+.4f} | {r['delong_z']:+.3f} | "
             f"{r['delong_p_value']:.4f} ({r['delong_sig']}) |"
         )
+    md_lines.extend(
+        [
+            "",
+            "_Note: Per-seed, `XGBoost + Platt` (`XGBoostPlatt`) applies a strictly monotonic 2-parameter Val-only Platt transform to `XGBoost` scores and therefore yields identical single-seed rank tests (e.g., Seed 42); under 5-seed probability averaging, minor differences arise from the nonlinearity of the Platt sigmoid._",
+        ]
+    )
     (out_dir / "table2_significance.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
 
     tex_lines = [
         r"\begin{table}[t]",
         r"\centering",
-        r"\caption{Two-Sided Statistical Significance Tests of \texttt{DeBoil-EDL} against Tabular Baselines on the 2023--2024 Test Set (Paired Bootstrap for PR-AUC; Exact DeLong Test for AUROC).}",
+        r"\caption{Two-Sided Statistical Significance Tests of \texttt{DeBoil-EDL} against Tabular and Multimodal Baselines on the 2023--2024 Test Set (Paired Bootstrap for PR-AUC; Exact DeLong Test for AUROC).}",
         r"\label{tab:significance}",
         r"\resizebox{\columnwidth}{!}{%",
         r"\begin{tabular}{llcccc}",
@@ -451,12 +621,24 @@ def _format_sig_outputs(rows: List[Dict[str, Any]], out_dir: Path) -> None:
         r"\midrule",
     ]
     for r in rows:
+        b_tex = MODEL_DISPLAY_TEX.get(r["baseline"], r["baseline"])
         tex_lines.append(
-            f"{r['eval_mode']} & {r['baseline']} & "
-            rf"${r['delta_pr_auc']:+.4f}$ & ${r['pr_auc_p_value']:.4f}$ ({r['pr_auc_sig']}) & "
-            rf"${r['delta_auroc']:+.4f}$ & ${r['delong_p_value']:.4f}$ ({r['delong_sig']}) \\"
+            f"{r['eval_mode']} & {b_tex} & "
+            rf"${r['delta_pr_auc']:+.4f}$ & ${r['pr_auc_p_value']:.4f}$ ({_sig_tex_escape(r['pr_auc_sig'])}) & "
+            rf"${r['delta_auroc']:+.4f}$ & ${r['delong_p_value']:.4f}$ ({_sig_tex_escape(r['delong_sig'])}) \\"
         )
-    tex_lines.extend([r"\bottomrule", r"\end{tabular}%", r"}", r"\end{table}"])
+    tex_lines.extend(
+        [
+            r"\bottomrule",
+            r"\end{tabular}%",
+            r"}",
+            r"\begin{minipage}{\columnwidth}",
+            r"\vspace{3pt}",
+            r"\footnotesize\textit{Notes:} Per-seed, \texttt{XGBoost + Platt} applies a strictly monotonic Val-only Platt transform to \texttt{XGBoost} scores and thus yields identical single-seed rank tests; under 5-seed probability averaging, minor differences arise from the nonlinearity of the Platt sigmoid. Significance: $^{***}p<0.001$, $^{**}p<0.01$, $^{*}p<0.05$, $^{\dagger}p<0.10$.",
+            r"\end{minipage}",
+            r"\end{table}",
+        ]
+    )
     (out_dir / "table2_significance.tex").write_text("\n".join(tex_lines) + "\n", encoding="utf-8")
 
 
@@ -468,6 +650,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Run Table 4A stress tests & paired significance tests.")
     p.add_argument("--data-path", type=str, default="data/embeddings/shared_bge_m3_2017_2024.pt")
     p.add_argument("--ckpt-dir", type=str, default="data/results/checkpoints_v3")
+    p.add_argument(
+        "--extra-pred-dir",
+        type=str,
+        default="",
+        help="Directory containing `extra_baselines_preds_seed{seed}.npz` (auto-probed if omitted).",
+    )
     p.add_argument("--out-dir", type=str, default="results/tables")
     p.add_argument("--seeds", type=int, nargs="+", default=[42, 43, 44, 45, 46])
     p.add_argument("--batch-size", type=int, default=256)
@@ -477,7 +665,23 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+def _resolve_extra_pred_dir(args: argparse.Namespace) -> Optional[Path]:
+    if args.extra_pred_dir:
+        return Path(args.extra_pred_dir)
+    candidates = [
+        Path(args.ckpt_dir).parent / "tables_v3",
+        Path(args.out_dir),
+        Path("data/results/tables_v3"),
+    ]
+    for cand in candidates:
+        if cand.exists() and any(cand.glob("extra_baselines_preds_seed*.npz")):
+            return cand
+    return None
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    if not _HAS_TORCH:
+        raise RuntimeError("PyTorch is required to run zero-retrain DeBoil-EDL checkpoint inference.")
     args = parse_args(argv)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -541,15 +745,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         else None
     )
 
-    # 2) Fit fast tabular baselines for subgroup comparison & paired significance
+    # 2) Fit fast tabular baselines & load zero-retrain extra-baseline prediction caches
     baselines = fit_tabular_baseline_probs(bundle, part_idx, seeds=valid_seeds)
+
+    extra_pred_dir = _resolve_extra_pred_dir(args)
+    extra_baselines: Dict[str, Dict[str, Any]] = {}
+    if extra_pred_dir is not None and extra_pred_dir.exists():
+        extra_baselines = load_extra_baseline_preds(
+            extra_pred_dir,
+            seeds=valid_seeds,
+            expected_test_len=len(y_te),
+            expected_test_row_idx=te_idx,
+        )
+    else:
+        print("[INFO] No `extra_baselines_preds_seed*.npz` cache found; proceeding with tabular baselines.")
+
+    # Cached extra baselines take precedence (e.g., cached XGBoostPlatt matches run_extra_baselines.py)
+    merged_baselines: Dict[str, Dict[str, Any]] = {**baselines, **extra_baselines}
 
     all_models: Dict[str, Dict[str, Any]] = {
         "DeBoil-EDL": {"probs_seeds": deboil_probs_seeds, "thresholds": deboil_ths}
     }
-    for bname in ("XGBoost", "Logistic", "LightGBM"):
-        if bname in baselines:
-            all_models[bname] = baselines[bname]
+    for mname in STRESS_MODEL_ORDER:
+        if mname != "DeBoil-EDL" and mname in merged_baselines:
+            all_models[mname] = merged_baselines[mname]
 
     # 3) Define Table 4 Panel A High-Stakes Subgroups
     ft_raw = first_off_te == 1
@@ -617,15 +836,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     # 4) Paired Statistical Significance Tests (PR-AUC Bootstrap & AUROC DeLong)
     sig_rows: List[Dict[str, Any]] = []
-    for eval_mode, idx_sel in (("5-Seed Ensemble", None), ("Seed 42", 0)):
+    first_seed_label = f"Seed {valid_seeds[0]}"
+    for eval_mode, idx_sel in (("5-Seed Ensemble", None), (first_seed_label, 0)):
         p_deboil = deboil_prob_ens if idx_sel is None else deboil_probs_seeds[idx_sel]
-        for bname in ("XGBoost", "Logistic", "LightGBM"):
-            if bname not in baselines:
+        for bname in SIG_BASELINE_ORDER:
+            if bname not in merged_baselines:
                 continue
             p_base = (
-                baselines[bname]["probs_seeds"].mean(axis=0)
+                merged_baselines[bname]["probs_seeds"].mean(axis=0)
                 if idx_sel is None
-                else baselines[bname]["probs_seeds"][idx_sel]
+                else merged_baselines[bname]["probs_seeds"][idx_sel]
             )
             boot = paired_bootstrap_pr_auc_test(
                 y_te, p_deboil, p_base, n_boot=args.n_boot, seed=42
@@ -681,9 +901,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             cache_payload[f"deboil_view_u_{v}"] = np.mean(
                 [r["view_u"][v] for r in deboil_seed_res], axis=0
             ).astype(np.float32)
-    for bname, bdata in baselines.items():
+    for bname, bdata in merged_baselines.items():
         cache_payload[f"prob_{bname}_seeds"] = bdata["probs_seeds"].astype(np.float32)
         cache_payload[f"prob_{bname}_ens"] = bdata["probs_seeds"].mean(axis=0).astype(np.float32)
+        if bname == "UMARStyleDempster":
+            if "u_demp_seeds" in bdata:
+                cache_payload["umar_u_demp_seeds"] = bdata["u_demp_seeds"].astype(np.float32)
+                cache_payload["umar_u_demp_ens"] = bdata["u_demp_seeds"].mean(axis=0).astype(np.float32)
+            if "k_demp_seeds" in bdata:
+                cache_payload["umar_k_demp_seeds"] = bdata["k_demp_seeds"].astype(np.float32)
+                cache_payload["umar_k_demp_ens"] = bdata["k_demp_seeds"].mean(axis=0).astype(np.float32)
 
     cache_path = out_dir / "e1_test_predictions_v3.npz"
     np.savez_compressed(cache_path, **cache_payload)

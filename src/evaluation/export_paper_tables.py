@@ -11,30 +11,42 @@ import csv
 import json
 import math
 from pathlib import Path
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
 MAIN_MODELS_ORDER = [
     "Logistic",
     "XGBoost",
+    "XGBoostPlatt",
     "LightGBM",
     "TextOnlyMLP",
+    "ConcatMLP",
+    "CrossAttnMM",
+    "UMARStyleDempster",
     "DeBoil-EDL",
 ]
 
 MAIN_MODEL_DISPLAY = {
     "Logistic": "Logistic Regression (Tabular 38-d)",
     "XGBoost": "XGBoost (Bao et al., 2020 style)",
+    "XGBoostPlatt": "XGBoost + Val Platt (Tabular 38-d)",
     "LightGBM": "LightGBM (Tabular 38-d)",
     "TextOnlyMLP": "Text-Only MLP (Pooled BGE-M3)",
+    "ConcatMLP": "Multimodal Concat-MLP + Val Platt",
+    "CrossAttnMM": "Cross-Attn Multimodal (HAN-style) + Val Platt",
+    "UMARStyleDempster": "UMAR-Style 3-View Dempster + Val Platt",
     "DeBoil-EDL": r"\textbf{DeBoil-EDL (Ours)}",
 }
 
 MAIN_MODEL_DISPLAY_PLAIN = {
     "Logistic": "Logistic Regression (Tabular 38-d)",
     "XGBoost": "XGBoost (Bao et al., 2020 style)",
+    "XGBoostPlatt": "XGBoost + Val Platt (Tabular 38-d)",
     "LightGBM": "LightGBM (Tabular 38-d)",
     "TextOnlyMLP": "Text-Only MLP (Pooled BGE-M3)",
+    "ConcatMLP": "Multimodal Concat-MLP + Val Platt",
+    "CrossAttnMM": "Cross-Attn Multimodal (HAN-style) + Val Platt",
+    "UMARStyleDempster": "UMAR-Style 3-View Dempster + Val Platt",
     "DeBoil-EDL": "DeBoil-EDL (Ours)",
 }
 
@@ -122,69 +134,121 @@ def _mean_std(vals: Sequence[float]) -> Tuple[float, float]:
     return mean, math.sqrt(var)
 
 
+def _display_round(value: float, decimals: int) -> float:
+    if not math.isfinite(value):
+        return float("nan")
+    return float(f"{value:.{decimals}f}")
+
+
 def _rank_best_and_second(
-    values: Sequence[float], higher_is_better: bool
+    values: Sequence[float], higher_is_better: bool, decimals: int = 8
 ) -> Tuple[float, float]:
-    uniq = sorted(set(round(v, 8) for v in values), reverse=higher_is_better)
+    uniq = sorted(
+        set(_display_round(v, decimals) for v in values if math.isfinite(v)),
+        reverse=higher_is_better,
+    )
     best = uniq[0] if uniq else float("nan")
     second = uniq[1] if len(uniq) > 1 else float("nan")
     return best, second
 
 
+def _parse_test_csv_rows(path: Path) -> List[Tuple[str, Dict[str, float]]]:
+    out: List[Tuple[str, Dict[str, float]]] = []
+    for r in _read_csv_rows(path):
+        if r.get("split") != "test":
+            continue
+        m = r.get("model", "")
+        if not m:
+            continue
+        parsed: Dict[str, float] = {}
+        for k, v in r.items():
+            try:
+                parsed[k] = float(v)
+            except (TypeError, ValueError):
+                pass
+        out.append((m, parsed))
+    return out
+
+
+def _summarize_model_records(model: str, recs: Sequence[Dict[str, float]]) -> Dict[str, Any]:
+    row: Dict[str, Any] = {
+        "model": model,
+        "display_name": MAIN_MODEL_DISPLAY_PLAIN.get(model, model),
+        "n_seeds": len(recs),
+    }
+    for key, _, _, _, dec, _ in TABLE2_METRICS:
+        vals = [rec[key] for rec in recs if key in rec]
+        mu, sd = _mean_std(vals)
+        row[f"{key}_mean"] = mu
+        row[f"{key}_std"] = sd
+        row[key] = f"{mu:.{dec}f} ± {sd:.{dec}f}"
+    return row
+
+
 def build_table2(
     tables_dir: Path,
     seeds: Sequence[int] = (42, 43, 44, 45, 46),
+    extra_tables_dir: Optional[Path] = None,
 ) -> Tuple[List[Dict[str, Any]], str, str]:
-    """Aggregate 5-seed test metrics into Table 2 (CSV rows, Markdown, LaTeX)."""
+    """Aggregate 5-seed test metrics into Table 2 (CSV rows, Markdown, LaTeX).
+
+    Merges archived `e1_full_seed*.csv` (DeBoil-EDL + original 4 baselines) with
+    incremental `e1_extra_baselines_seed*.csv` (XGBoostPlatt, ConcatMLP, CrossAttnMM,
+    UMARStyleDempster) into the 9-model comparison table while guaranteeing that
+    archived models are never overwritten.
+    """
+    extra_dir = extra_tables_dir if extra_tables_dir is not None else tables_dir
     per_model: Dict[str, List[Dict[str, float]]] = {m: [] for m in MAIN_MODELS_ORDER}
 
+    # 1) Load archived primary 5-seed results first (strictly authoritative)
     loaded_individual = False
     for s in seeds:
         p = tables_dir / f"e1_full_seed{s}.csv"
         if not p.exists():
             continue
         loaded_individual = True
-        for r in _read_csv_rows(p):
-            if r.get("split") != "test":
-                continue
-            m = r.get("model", "")
+        for m, parsed in _parse_test_csv_rows(p):
             if m not in per_model:
                 per_model[m] = []
-            parsed = {}
-            for k, v in r.items():
-                try:
-                    parsed[k] = float(v)
-                except (TypeError, ValueError):
-                    pass
             per_model[m].append(parsed)
+
+    # 2) Load incremental extra baselines (never overwrite archived models)
+    extra_per_model: Dict[str, List[Dict[str, float]]] = {}
+    for s in seeds:
+        ep = extra_dir / f"e1_extra_baselines_seed{s}.csv"
+        if not ep.exists():
+            continue
+        for m, parsed in _parse_test_csv_rows(ep):
+            extra_per_model.setdefault(m, []).append(parsed)
 
     summary_rows: List[Dict[str, Any]] = []
     if loaded_individual:
+        locked_models = {m for m, recs in per_model.items() if recs}
+        for m, recs in extra_per_model.items():
+            if m in locked_models:
+                continue
+            per_model.setdefault(m, []).extend(recs)
+
         models_present = [m for m in MAIN_MODELS_ORDER if per_model.get(m)]
         for m in per_model:
             if m not in models_present and per_model[m]:
                 models_present.append(m)
         for m in models_present:
-            recs = per_model[m]
-            row: Dict[str, Any] = {
-                "model": m,
-                "display_name": MAIN_MODEL_DISPLAY_PLAIN.get(m, m),
-                "n_seeds": len(recs),
-            }
-            for key, _, _, _, dec, _ in TABLE2_METRICS:
-                vals = [rec[key] for rec in recs if key in rec]
-                mu, sd = _mean_std(vals)
-                row[f"{key}_mean"] = mu
-                row[f"{key}_std"] = sd
-                row[key] = f"{mu:.{dec}f} ± {sd:.{dec}f}"
-            summary_rows.append(row)
+            summary_rows.append(_summarize_model_records(m, per_model[m]))
     else:
         sum_path = tables_dir / "e1_main_5seed_summary.csv"
         if not sum_path.exists():
-            raise FileNotFoundError(f"Neither individual seed CSVs nor {sum_path} found.")
+            alt_sum = tables_dir / "table2_main_5seed.csv"
+            if alt_sum.exists():
+                sum_path = alt_sum
+            else:
+                raise FileNotFoundError(
+                    f"Neither individual seed CSVs nor {sum_path} / {alt_sum} found."
+                )
+        row_by_model: Dict[str, Dict[str, Any]] = {}
         for r in _read_csv_rows(sum_path):
             m = r["model"]
-            row = {
+            row: Dict[str, Any] = {
                 "model": m,
                 "display_name": MAIN_MODEL_DISPLAY_PLAIN.get(m, m),
                 "n_seeds": int(float(r.get("n_seeds", 5))),
@@ -195,13 +259,23 @@ def build_table2(
                 row[f"{key}_mean"] = mu
                 row[f"{key}_std"] = sd
                 row[key] = f"{mu:.{dec}f} ± {sd:.{dec}f}"
-            summary_rows.append(row)
+            row_by_model[m] = row
 
-    # Best & second-best per metric
+        for m, recs in extra_per_model.items():
+            if m not in row_by_model and recs:
+                row_by_model[m] = _summarize_model_records(m, recs)
+
+        ordered_models = [m for m in MAIN_MODELS_ORDER if m in row_by_model]
+        for m in row_by_model:
+            if m not in ordered_models:
+                ordered_models.append(m)
+        summary_rows = [row_by_model[m] for m in ordered_models]
+
+    # Best & second-best per metric (ranked at displayed precision so exact monotonic ties match)
     ranks: Dict[str, Tuple[float, float]] = {}
-    for key, _, _, hib, _, _ in TABLE2_METRICS:
+    for key, _, _, hib, dec, _ in TABLE2_METRICS:
         vals = [float(r[f"{key}_mean"]) for r in summary_rows]
-        ranks[key] = _rank_best_and_second(vals, hib)
+        ranks[key] = _rank_best_and_second(vals, hib, decimals=dec)
 
     # Markdown
     md_headers = ["Model", "Seeds"] + [h_md for _, _, h_md, _, _, _ in TABLE2_METRICS]
@@ -221,13 +295,14 @@ def build_table2(
             sd = float(r[f"{key}_std"])
             best, _ = ranks[key]
             txt = f"{mu:.{dec}f} ± {sd:.{dec}f}"
-            if round(mu, 8) == best:
+            if _display_round(mu, dec) == best:
                 txt = f"**{txt}**"
             cells.append(txt)
         md_lines.append("| " + " | ".join(cells) + " |")
     md_lines.append("")
     md_lines.append(
         "_Notes: Strict Out-of-Time split (2018–2021 Train / 2022 Val / 2023–2024 Test, N=10,421, 851 positives, pos rate 8.17%). "
+        "`XGBoost + Val Platt` applies 2-parameter monotonic Platt calibration fitted strictly on 2022 Val (preserving exact XGBoost ranking while improving ECE). "
         "Best value per column in **bold**. Higher is better except ECE (lower is better)._"
     )
     md_text = "\n".join(md_lines) + "\n"
@@ -255,9 +330,9 @@ def build_table2(
             sd = float(r[f"{key}_std"])
             best, second = ranks[key]
             cell_core = f"{mu:.{dec}f} \\pm {sd:.{dec}f}"
-            if round(mu, 8) == best:
+            if _display_round(mu, dec) == best:
                 cells.append(rf"$\mathbf{{{cell_core}}}$")
-            elif round(mu, 8) == second:
+            elif _display_round(mu, dec) == second:
                 cells.append(rf"\underline{{${cell_core}$}}")
             else:
                 cells.append(rf"${cell_core}$")
@@ -269,7 +344,7 @@ def build_table2(
             r"}",
             r"\begin{minipage}{\textwidth}",
             r"\vspace{4pt}",
-            r"\footnotesize\textit{Notes:} All models are trained strictly on 2018--2021 as-first-reported data, tuned/calibrated on 2022 Val, and evaluated out-of-time on 2023--2024 Test. CS@10:1 (\%) denotes Expected Audit Cost Saving at a 10\% inspection budget under $C_{\text{FN}}:C_{\text{FP}}=10:1$.",
+            r"\footnotesize\textit{Notes:} All models are trained strictly on 2018--2021 as-first-reported data, tuned/calibrated on 2022 Val, and evaluated out-of-time on 2023--2024 Test. \texttt{XGBoost + Val Platt} applies strictly monotonic 2-parameter Platt calibration fitted on 2022 Val (preserving exact XGBoost ranking while improving ECE); \texttt{Concat-MLP}, \texttt{Cross-Attn Multimodal}, and \texttt{UMAR-Style 3-View Dempster} are likewise calibrated strictly on 2022 Val. CS@10:1 (\%) denotes Expected Audit Cost Saving at a 10\% inspection budget under $C_{\text{FN}}:C_{\text{FP}}=10:1$.",
             r"\end{minipage}",
             r"\end{table*}",
         ]
@@ -674,11 +749,18 @@ def build_table1(processed_dir: Path) -> Tuple[List[Dict[str, Any]], str, str]:
 def main(argv: Sequence[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Export paper-ready Table 1, Table 2, Table 3, and Table 5B.")
     p.add_argument("--tables-dir", type=str, default="data/results/tables_v3")
+    p.add_argument(
+        "--extra-tables-dir",
+        type=str,
+        default="",
+        help="Optional directory containing `e1_extra_baselines_seed*.csv` (defaults to `--tables-dir`).",
+    )
     p.add_argument("--processed-dir", type=str, default="data/processed")
     p.add_argument("--out-dir", type=str, default="results/tables")
     args = p.parse_args(argv)
 
     tables_dir = Path(args.tables_dir)
+    extra_tables_dir = Path(args.extra_tables_dir) if args.extra_tables_dir else None
     processed_dir = Path(args.processed_dir)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -690,7 +772,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         (out_dir / "table1_dataset_protocol.tex").write_text(t1_tex, encoding="utf-8")
         print(f"[OK] Exported Table 1 -> {out_dir / 'table1_dataset_protocol.{csv,md,tex}'}")
 
-    t2_rows, t2_md, t2_tex = build_table2(tables_dir)
+    t2_rows, t2_md, t2_tex = build_table2(tables_dir, extra_tables_dir=extra_tables_dir)
     _write_csv(t2_rows, out_dir / "table2_main_5seed.csv")
     (out_dir / "table2_main_5seed.md").write_text(t2_md, encoding="utf-8")
     (out_dir / "table2_main_5seed.tex").write_text(t2_tex, encoding="utf-8")
