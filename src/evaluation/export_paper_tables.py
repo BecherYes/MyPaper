@@ -55,6 +55,7 @@ ABLATION_ORDER = [
     "wo_null_sink",
     "wo_symmetric_yager",
     "wo_directional_conflict_gate",
+    "wo_cross_modal_synergy",
     "wo_crid_aux_head",
     "text_only",
     "tabular_only",
@@ -69,6 +70,7 @@ ABLATION_DISPLAY = {
     "wo_null_sink": r"\quad w/o Null-Sink Attention",
     "wo_symmetric_yager": r"\quad w/o Symmetric Yager (Dempster)",
     "wo_directional_conflict_gate": r"\quad w/o Directional Conflict Gate",
+    "wo_cross_modal_synergy": r"\quad w/o Cross-Modal Corroboration",
     "wo_crid_aux_head": r"\quad w/o CRID Aux Head",
     "text_only": r"\quad Text-Only View",
     "tabular_only": r"\quad Tabular-Only Views",
@@ -83,6 +85,7 @@ ABLATION_DISPLAY_PLAIN = {
     "wo_null_sink": "w/o Null-Sink Attention",
     "wo_symmetric_yager": "w/o Symmetric Yager (Dempster)",
     "wo_directional_conflict_gate": "w/o Directional Conflict Gate",
+    "wo_cross_modal_synergy": "w/o Cross-Modal Corroboration",
     "wo_crid_aux_head": "w/o CRID Aux Head",
     "text_only": "Text-Only View",
     "tabular_only": "Tabular-Only Views",
@@ -189,18 +192,20 @@ def build_table2(
     tables_dir: Path,
     seeds: Sequence[int] = (42, 43, 44, 45, 46),
     extra_tables_dir: Optional[Path] = None,
+    baseline_tables_dir: Optional[Path] = None,
 ) -> Tuple[List[Dict[str, Any]], str, str]:
     """Aggregate 5-seed test metrics into Table 2 (CSV rows, Markdown, LaTeX).
 
-    Merges archived `e1_full_seed*.csv` (DeBoil-EDL + original 4 baselines) with
-    incremental `e1_extra_baselines_seed*.csv` (XGBoostPlatt, ConcatMLP, CrossAttnMM,
-    UMARStyleDempster) into the 9-model comparison table while guaranteeing that
-    archived models are never overwritten.
+    Merges primary `e1_full_seed*.csv` in `tables_dir` (authoritative, never overwritten),
+    optional archived baseline `e1_full_seed*.csv` in `baseline_tables_dir` (zero-retrain
+    reuse of `Logistic`, `XGBoost`, `LightGBM`, `TextOnlyMLP`), and incremental
+    `e1_extra_baselines_seed*.csv` in `extra_tables_dir` (`XGBoostPlatt`, `ConcatMLP`,
+    `CrossAttnMM`, `UMARStyleDempster`) into the 9-model comparison table.
     """
     extra_dir = extra_tables_dir if extra_tables_dir is not None else tables_dir
     per_model: Dict[str, List[Dict[str, float]]] = {m: [] for m in MAIN_MODELS_ORDER}
 
-    # 1) Load archived primary 5-seed results first (strictly authoritative)
+    # 1) Load primary 5-seed results first (strictly authoritative; locks loaded models)
     loaded_individual = False
     for s in seeds:
         p = tables_dir / f"e1_full_seed{s}.csv"
@@ -212,7 +217,21 @@ def build_table2(
                 per_model[m] = []
             per_model[m].append(parsed)
 
-    # 2) Load incremental extra baselines (never overwrite archived models)
+    # 1b) Optionally merge archived original 4 baselines from a separate baseline dir
+    #     (e.g., when tables_v4 holds only DeBoil-EDL v4 and tables_v3 holds archived baselines)
+    if baseline_tables_dir is not None and baseline_tables_dir != tables_dir:
+        primary_locked = {m for m, recs in per_model.items() if recs}
+        for s in seeds:
+            bp = baseline_tables_dir / f"e1_full_seed{s}.csv"
+            if not bp.exists():
+                continue
+            loaded_individual = True
+            for m, parsed in _parse_test_csv_rows(bp):
+                if m in primary_locked:
+                    continue
+                per_model.setdefault(m, []).append(parsed)
+
+    # 2) Load incremental extra baselines (never overwrite locked models)
     extra_per_model: Dict[str, List[Dict[str, float]]] = {}
     for s in seeds:
         ep = extra_dir / f"e1_extra_baselines_seed{s}.csv"
@@ -750,6 +769,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Export paper-ready Table 1, Table 2, Table 3, and Table 5B.")
     p.add_argument("--tables-dir", type=str, default="data/results/tables_v3")
     p.add_argument(
+        "--baseline-tables-dir",
+        type=str,
+        default="",
+        help="Optional directory with archived `e1_full_seed*.csv` baselines when `--tables-dir` holds only updated DeBoil-EDL runs.",
+    )
+    p.add_argument(
         "--extra-tables-dir",
         type=str,
         default="",
@@ -760,6 +785,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = p.parse_args(argv)
 
     tables_dir = Path(args.tables_dir)
+    baseline_tables_dir = Path(args.baseline_tables_dir) if args.baseline_tables_dir else None
     extra_tables_dir = Path(args.extra_tables_dir) if args.extra_tables_dir else None
     processed_dir = Path(args.processed_dir)
     out_dir = Path(args.out_dir)
@@ -772,7 +798,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         (out_dir / "table1_dataset_protocol.tex").write_text(t1_tex, encoding="utf-8")
         print(f"[OK] Exported Table 1 -> {out_dir / 'table1_dataset_protocol.{csv,md,tex}'}")
 
-    t2_rows, t2_md, t2_tex = build_table2(tables_dir, extra_tables_dir=extra_tables_dir)
+    t2_rows, t2_md, t2_tex = build_table2(
+        tables_dir,
+        extra_tables_dir=extra_tables_dir,
+        baseline_tables_dir=baseline_tables_dir,
+    )
     _write_csv(t2_rows, out_dir / "table2_main_5seed.csv")
     (out_dir / "table2_main_5seed.md").write_text(t2_md, encoding="utf-8")
     (out_dir / "table2_main_5seed.tex").write_text(t2_tex, encoding="utf-8")

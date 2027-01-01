@@ -64,6 +64,7 @@ except ImportError:  # pragma: no cover
         "wo_null_sink",
         "wo_symmetric_yager",
         "wo_directional_conflict_gate",
+        "wo_cross_modal_synergy",
         "wo_crid_aux_head",
         "text_only",
         "tabular_only",
@@ -139,10 +140,11 @@ def predict_model(
         x_gov = batch["x_gov"].to(device, non_blocking=True)
 
         with _get_autocast_context(device, use_amp):
+            keep_fp16 = bool(use_amp and device.type in ("cuda", "mps"))
             out = model(
-                e_mda=e_mda.float() if not use_amp else e_mda,
+                e_mda=e_mda if keep_fp16 else e_mda.float(),
                 mda_mask=mda_mask,
-                e_kam_spec=e_kam_spec.float() if not use_amp else e_kam_spec,
+                e_kam_spec=e_kam_spec if keep_fp16 else e_kam_spec.float(),
                 kam_mask=kam_mask,
                 rho_self_mean=rho_self_mean,
                 rho_peer_mean=rho_peer_mean,
@@ -304,13 +306,13 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--weight-decay", type=float, default=1e-2)
     p.add_argument("--dropout", type=float, default=0.2)
     p.add_argument("--kl-lambda", type=float, default=0.05)
-    p.add_argument("--aux-gamma", type=float, default=0.2)
+    p.add_argument("--aux-gamma", type=float, default=0.15)
     p.add_argument("--patience", type=int, default=6)
     p.add_argument("--ablation", type=str, default="full", choices=list(ABLATION_CHOICES))
     p.add_argument("--use-refit-2024-labels", action="store_true")
     p.add_argument("--pos-weight", type=float, default=1.5, help="Positive class weight in BCE/EDL loss (mild to preserve calibration).")
-    p.add_argument("--edl-weight", type=float, default=0.30, help="Weight on per-view Dirichlet Bayes risk.")
-    p.add_argument("--rank-weight", type=float, default=0.25, help="Weight on pairwise top-push ranking loss.")
+    p.add_argument("--edl-weight", type=float, default=0.15, help="Weight on per-view Dirichlet Bayes risk.")
+    p.add_argument("--rank-weight", type=float, default=0.08, help="Weight on pairwise top-push ranking loss.")
     p.add_argument("--top-k-avg", type=int, default=3, help="Average weights of top-k Val PR-AUC epochs (1 disables averaging).")
     p.add_argument("--no-val-calibrate", action="store_true", help="Disable Val-only Platt temperature calibration.")
     p.add_argument("--run-baselines", action="store_true")
@@ -412,7 +414,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     model = DeBoilEDL(cfg).to(device)
     n_params = model.count_parameters(trainable_only=True)
     print(
-        f"[INFO] DeBoil-EDL v2 trainable parameters: {n_params:,} "
+        f"[INFO] DeBoil-EDL v4 trainable parameters: {n_params:,} "
         f"(has_aux_head={model.has_aux_head}, base_rate={train_base_rate:.4f})"
     )
 
@@ -460,10 +462,11 @@ def main(argv: Optional[List[str]] = None) -> int:
 
             optimizer.zero_grad(set_to_none=True)
             with _get_autocast_context(device, args.amp):
+                keep_fp16 = bool(args.amp and device.type in ("cuda", "mps"))
                 out = model(
-                    e_mda=e_mda.float() if not args.amp else e_mda,
+                    e_mda=e_mda if keep_fp16 else e_mda.float(),
                     mda_mask=mda_mask,
-                    e_kam_spec=e_kam_spec.float() if not args.amp else e_kam_spec,
+                    e_kam_spec=e_kam_spec if keep_fp16 else e_kam_spec.float(),
                     kam_mask=kam_mask,
                     rho_self_mean=rho_self_mean,
                     rho_peer_mean=rho_peer_mean,
@@ -499,6 +502,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         epoch_times.append(ep_time)
 
         val_pred = predict_model(model, dl_val, device=device, use_amp=args.amp)
+        if not np.isfinite(val_pred["prob"]).all() or not np.isfinite(val_pred["logit"]).all():
+            print(f"[WARN] Epoch {epoch:02d} produced non-finite Val predictions; skipping checkpoint update.")
+            bad_epochs += 1
+            continue
         val_th = find_best_f1_threshold(val_pred["y_true"], val_pred["prob"])
         val_m = compute_all_metrics(val_pred["y_true"], val_pred["prob"], threshold=val_th)
         avg_loss = running_loss / max(1, n_batches)

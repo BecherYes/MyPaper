@@ -62,7 +62,7 @@ PALETTE = {
     "XGBoost + Platt": "#008B8B",  # Dark Teal
     "Cross-Attn MM": "#8E44AD",    # Royal Purple
     "UMAR-Dempster": "#D35400",    # Burnt Orange
-    "Concat-MLP": "#16A085",       # Emerald
+    "Concat-MLP": "#27AE60",       # Crisp Emerald Green
     "Logistic": "#2CA02C",         # Forest Green
     "LightGBM": "#E67E22",         # Warm Orange
     "Random": "#7F8C8D",           # Slate Gray
@@ -385,10 +385,11 @@ def compute_exact_group_shapley(
         for start in range(0, len(sub_idx), bsz):
             end = min(start + bsz, len(sub_idx))
             with _get_autocast_context(device, use_amp):
+                keep_fp16 = bool(use_amp and device.type in ("cuda", "mps"))
                 out = model(
-                    e_mda=m_in[start:end].float() if not use_amp else m_in[start:end],
+                    e_mda=m_in[start:end] if keep_fp16 else m_in[start:end].float(),
                     mda_mask=mda_mask[start:end],
-                    e_kam_spec=k_in[start:end].float() if not use_amp else k_in[start:end],
+                    e_kam_spec=k_in[start:end] if keep_fp16 else k_in[start:end].float(),
                     kam_mask=kam_mask[start:end],
                     rho_self_mean=rs_in[start:end],
                     rho_peer_mean=rp_in[start:end],

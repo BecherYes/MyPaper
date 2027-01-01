@@ -323,10 +323,11 @@ def infer_deboil_checkpoint(
         x_gov = batch["x_gov"].to(device, non_blocking=True)
 
         with _get_autocast_context(device, use_amp):
+            keep_fp16 = bool(use_amp and device.type in ("cuda", "mps"))
             out = model(
-                e_mda=e_mda.float() if not use_amp else e_mda,
+                e_mda=e_mda if keep_fp16 else e_mda.float(),
                 mda_mask=mda_mask,
-                e_kam_spec=e_kam_spec.float() if not use_amp else e_kam_spec,
+                e_kam_spec=e_kam_spec if keep_fp16 else e_kam_spec.float(),
                 kam_mask=kam_mask,
                 rho_self_mean=rho_self_mean,
                 rho_peer_mean=rho_peer_mean,
@@ -915,6 +916,55 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     cache_path = out_dir / "e1_test_predictions_v3.npz"
     np.savez_compressed(cache_path, **cache_payload)
     print(f"[OK] Saved inference cache -> {cache_path}")
+
+    # 6) Export high-conflict uncertainty collapse contrast (DeBoil-EDL vs UMAR-Dempster)
+    if "umar_u_demp_ens" in cache_payload and "umar_k_demp_ens" in cache_payload:
+        k_d = cache_payload["umar_k_demp_ens"].astype(np.float64)
+        u_d = cache_payload["umar_u_demp_ens"].astype(np.float64)
+        k_y = deboil_k_ens.astype(np.float64)
+        u_y = deboil_u_ens.astype(np.float64)
+        q90_d, q10_d = float(np.quantile(k_d, 0.90)), float(np.quantile(k_d, 0.10))
+        q90_y, q10_y = float(np.quantile(k_y, 0.90)), float(np.quantile(k_y, 0.10))
+        hi_d, lo_d = k_d >= q90_d, k_d <= q10_d
+        hi_y, lo_y = k_y >= q90_y, k_y <= q10_y
+        collapse_stats = {
+            "deboil_edl": {
+                "all_mean_u": float(u_y.mean()),
+                "all_std_u": float(u_y.std()),
+                "all_mean_k": float(k_y.mean()),
+                "bottom10_k_thr": q10_y,
+                "bottom10_mean_u": float(u_y[lo_y].mean()),
+                "bottom10_pos_rate": float(y_te[lo_y].mean()),
+                "top10_k_thr": q90_y,
+                "top10_mean_u": float(u_y[hi_y].mean()),
+                "top10_pos_rate": float(y_te[hi_y].mean()),
+                "corr_k_u": float(np.corrcoef(k_y, u_y)[0, 1]) if u_y.std() > 1e-12 else 0.0,
+            },
+            "umar_dempster": {
+                "all_mean_u": float(u_d.mean()),
+                "all_std_u": float(u_d.std()),
+                "all_mean_k": float(k_d.mean()),
+                "bottom10_k_thr": q10_d,
+                "bottom10_mean_u": float(u_d[lo_d].mean()),
+                "bottom10_pos_rate": float(y_te[lo_d].mean()),
+                "top10_k_thr": q90_d,
+                "top10_mean_u": float(u_d[hi_d].mean()),
+                "top10_pos_rate": float(y_te[hi_d].mean()),
+                "corr_k_u": float(np.corrcoef(k_d, u_d)[0, 1]) if u_d.std() > 1e-12 else 0.0,
+            },
+            "top10_u_ratio_deboil_over_umar": float(
+                u_y[hi_y].mean() / max(float(u_d[hi_d].mean()), 1e-12)
+            ),
+        }
+        (out_dir / "conflict_collapse_summary.json").write_text(
+            json.dumps(collapse_stats, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        print(
+            f"[INFO] High-conflict Top-10% mean u: DeBoil-EDL={collapse_stats['deboil_edl']['top10_mean_u']:.4f} "
+            f"(pos_rate={collapse_stats['deboil_edl']['top10_pos_rate']*100:.2f}%) vs "
+            f"UMAR-Dempster={collapse_stats['umar_dempster']['top10_mean_u']:.4f} "
+            f"({collapse_stats['top10_u_ratio_deboil_over_umar']:.1f}x dynamic epistemic range)"
+        )
     return 0
 
 

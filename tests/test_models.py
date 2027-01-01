@@ -247,9 +247,19 @@ def test_null_sink_lk_zero_boundary_and_backward() -> None:
     # Non-negative directional conflict weights
     assert (out["conflict_weights"] >= 0.0).all()
 
-    # Single-batch backward pass produces finite non-zero gradients
+    # Single-batch backward pass produces finite non-zero gradients (including dirty NaN padding!)
+    e_mda_dirty = e_mda.clone()
+    e_kam_dirty = e_kam.clone()
+    e_mda_dirty[:, 24:, :] = float("nan")
+    e_kam_dirty[0, :, :] = float("nan")
+    out_dirty = model(
+        e_mda_dirty, mda_mask, e_kam_dirty, kam_mask, rho_s, rho_p, x_fin, x_gov,
+        return_aux=True, return_details=True,
+    )
+    assert torch.isfinite(out_dirty["prob"]).all() and torch.isfinite(out_dirty["u_fused"]).all()
+
     crit = DeBoilEDLLoss(pos_weight=5.0, kl_lambda=0.05, aux_gamma=0.2)
-    losses = crit(out, y_true=y, epoch=1, y_inq_aux=y_inq, inq_aux_mask=inq_mask)
+    losses = crit(out_dirty, y_true=y, epoch=1, y_inq_aux=y_inq, inq_aux_mask=inq_mask)
     assert torch.isfinite(losses["total"])
     losses["total"].backward()
     has_nonzero_grad = any(
@@ -257,6 +267,29 @@ def test_null_sink_lk_zero_boundary_and_backward() -> None:
         for p in model.parameters()
     )
     assert has_nonzero_grad
+
+    # CUDA FP16 AMP forward + backward regression check for DeBoil-EDL v4
+    if torch.cuda.is_available():
+        m_cuda = DeBoilEDL(DeBoilEDLConfig(ablation="full")).cuda()
+        m_cuda.train()
+        with torch.amp.autocast(device_type="cuda", dtype=torch.float16, enabled=True):
+            out_c = m_cuda(
+                e_mda_dirty.half().cuda(),
+                mda_mask.cuda(),
+                e_kam_dirty.half().cuda(),
+                kam_mask.cuda(),
+                rho_s.cuda(),
+                rho_p.cuda(),
+                x_fin.cuda(),
+                x_gov.cuda(),
+                return_aux=True,
+            )
+            loss_c = crit(out_c, y_true=y.cuda(), epoch=1, y_inq_aux=y_inq.cuda(), inq_aux_mask=inq_mask.cuda())["total"]
+        assert torch.isfinite(out_c["prob"]).all() and torch.isfinite(loss_c)
+        loss_c.backward()
+        for p in m_cuda.parameters():
+            if p.grad is not None:
+                assert torch.isfinite(p.grad).all()
 
 
 @pytest.mark.skipif(not _HAS_TORCH, reason="PyTorch not installed")
@@ -544,6 +577,23 @@ def test_export_paper_tables_9_model_merge_preserves_original_values(tmp_path: P
     assert "UMAR-Style 3-View Dempster" in tex_text
     assert r"\textbf{DeBoil-EDL (Ours)}" in tex_text
     assert "XGBoost + Val Platt" in md_text
+
+    # Verify 3-dir merge (tables_v4 DeBoil-EDL + tables_v3 archived baselines + tables_v3 extra baselines)
+    v4_dir = tmp_path / "tables_v4"
+    v4_dir.mkdir()
+    for s in seeds:
+        with open(v4_dir / f"e1_full_seed{s}.csv", "w", encoding="utf-8", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=fieldnames)
+            w.writeheader()
+            w.writerow(_make_row("DeBoil-EDL", s, 0.25))  # distinct v4 value
+    v4_rows, _, _ = build_table2(
+        v4_dir, seeds=seeds, extra_tables_dir=tmp_path, baseline_tables_dir=tmp_path
+    )
+    assert [r["model"] for r in v4_rows] == list(MAIN_MODELS_ORDER)
+    v4_map = {r["model"]: r for r in v4_rows}
+    assert v4_map["DeBoil-EDL"]["pr_auc_mean"] > ref_map["DeBoil-EDL"]["pr_auc_mean"]
+    for m in ("Logistic", "XGBoost", "LightGBM", "TextOnlyMLP"):
+        assert np.isclose(v4_map[m]["pr_auc_mean"], ref_map[m]["pr_auc_mean"], atol=1e-12)
 
     # Verify table2_main_5seed.csv fallback & NaN-safe ranking
     fallback_dir = tmp_path / "fallback_only"
