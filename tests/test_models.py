@@ -784,6 +784,26 @@ def test_concat_mlp_forward_backward_and_lk_zero() -> None:
         assert out_1.shape == (1,) and torch.isfinite(out_1).all()
 
 
+    # CUDA FP16 AMP forward + backward regression check (when GPU is available, e.g. Colab)
+    if torch.cuda.is_available():
+        m_cuda = ConcatMLP(tab_dim=38, txt_dim=2050, hidden_dim=128, num_res_blocks=2).cuda()
+        m_cuda.train()
+        with torch.amp.autocast(device_type="cuda", dtype=torch.float16, enabled=True):
+            out_c = m_cuda.forward_from_raw(
+                e_mda.half().cuda(),
+                mda_mask.cuda(),
+                e_kam.half().cuda(),
+                kam_mask.cuda(),
+                rho_s.cuda(),
+                rho_p.cuda(),
+                x_fin.cuda(),
+                x_gov.cuda(),
+            )
+            loss_c = torch.nn.functional.binary_cross_entropy_with_logits(out_c.float(), y.cuda())
+        assert torch.isfinite(out_c).all() and torch.isfinite(loss_c)
+        loss_c.backward()
+
+
 @pytest.mark.skipif(not _HAS_TORCH, reason="PyTorch not installed")
 def test_cross_attn_mm_softmax_row_sum_and_lk_zero_fallback() -> None:
     model = CrossAttnMM(emb_dim=1024, hidden_dim=128, num_heads=4, fin_dim=28, gov_dim=10)
@@ -846,6 +866,28 @@ def test_cross_attn_mm_softmax_row_sum_and_lk_zero_fallback() -> None:
                 e_mda[:2].half(), mda_mask[:2], e_kam[:2].half(), kam_mask[:2], x_fin[:2], x_gov[:2]
             )
             assert logits_bf16.shape == (2,) and torch.isfinite(logits_bf16).all()
+
+    # CUDA FP16 AMP forward + backward regression check (specifically catches FP16 masked_fill overflow)
+    if torch.cuda.is_available():
+        m_cuda = CrossAttnMM(emb_dim=1024, hidden_dim=128, num_heads=4, fin_dim=28, gov_dim=10).cuda()
+        m_cuda.train()
+        with torch.amp.autocast(device_type="cuda", dtype=torch.float16, enabled=True):
+            logits_c, det_c = m_cuda(
+                e_mda.half().cuda(),
+                mda_mask.cuda(),
+                e_kam.half().cuda(),
+                kam_mask.cuda(),
+                x_fin.cuda(),
+                x_gov.cuda(),
+                return_details=True,
+            )
+            loss_c = torch.nn.functional.binary_cross_entropy_with_logits(logits_c.float(), y.cuda())
+        assert torch.isfinite(logits_c).all() and torch.isfinite(loss_c)
+        assert torch.allclose(det_c["ctx"][0], torch.zeros_like(det_c["ctx"][0]), atol=1e-5)
+        loss_c.backward()
+        for p in m_cuda.parameters():
+            if p.grad is not None:
+                assert torch.isfinite(p.grad).all()
 
 
 @pytest.mark.skipif(not _HAS_TORCH, reason="PyTorch not installed")
@@ -923,3 +965,26 @@ def test_umar_style_dempster_independent_views_and_stability() -> None:
     assert torch.isfinite(b0_f).all() and torch.isfinite(b1_f).all() and torch.isfinite(u_f).all()
     assert torch.allclose(b0_f + b1_f + u_f, torch.ones_like(u_f), atol=1e-6)
     assert torch.isclose(k_f, torch.tensor([1.0]), atol=1e-6)
+
+    # 5. CUDA FP16 AMP forward + independent view backward regression check (when GPU is available)
+    if torch.cuda.is_available():
+        m_cuda = UMARStyleDempster(txt_dim=2050, fin_dim=28, gov_dim=10).cuda()
+        m_cuda.train()
+        with torch.amp.autocast(device_type="cuda", dtype=torch.float16, enabled=True):
+            op_f = m_cuda.fin_view(x_fin.cuda())
+            loss_f = crit(op_f["alpha"], y.cuda(), epoch=1)
+        assert torch.isfinite(loss_f)
+        loss_f.backward()
+        m_cuda.eval()
+        with torch.no_grad(), torch.amp.autocast(device_type="cuda", dtype=torch.float16, enabled=True):
+            out_c = m_cuda.forward_from_raw(
+                e_mda.half().cuda(),
+                mda_mask.cuda(),
+                e_kam.half().cuda(),
+                kam_mask.cuda(),
+                rho_s.cuda(),
+                rho_p.cuda(),
+                x_fin.cuda(),
+                x_gov.cuda(),
+            )
+        assert torch.isfinite(out_c["prob"]).all() and torch.isfinite(out_c["u_demp"]).all()

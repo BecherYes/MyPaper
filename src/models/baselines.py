@@ -385,13 +385,13 @@ def pool_text_features_np(
         m_mask_bool = mda_mask[start:end].astype(bool)
         m_den = np.maximum(m_mask_bool.sum(axis=1, keepdims=True).astype(np.float32), 1.0)
         m_chunk = e_mda[start:end].astype(np.float32, copy=False)
-        m_masked = np.where(m_mask_bool[:, :, None], m_chunk, 0.0)
+        m_masked = np.where(m_mask_bool[:, :, None], m_chunk, np.float32(0.0))
         out[start:end, :d] = m_masked.sum(axis=1) / m_den
 
         k_mask_bool = kam_mask[start:end].astype(bool)
         k_den = np.maximum(k_mask_bool.sum(axis=1, keepdims=True).astype(np.float32), 1.0)
         k_chunk = e_kam_spec[start:end].astype(np.float32, copy=False)
-        k_masked = np.where(k_mask_bool[:, :, None], k_chunk, 0.0)
+        k_masked = np.where(k_mask_bool[:, :, None], k_chunk, np.float32(0.0))
         out[start:end, d : 2 * d] = k_masked.sum(axis=1) / k_den
 
         out[start:end, 2 * d] = rho_self_mean[start:end].astype(np.float32, copy=False)
@@ -402,6 +402,11 @@ def pool_text_features_np(
 
 if _HAS_TORCH:
     from src.models.deboil_edl import _dirichlet_kl_div, evidence_to_opinion
+
+    def _disable_autocast(device: torch.device):
+        """Return a context manager that forces FP32 inside AMP blocks (prevents FP16 matmul overflow)."""
+        dtype_dev = device.type if device.type in ("cuda", "cpu", "mps") else "cpu"
+        return torch.amp.autocast(device_type=dtype_dev, enabled=False)
 
     def dempster_fuse_exact(
         b0_list: Sequence[torch.Tensor],
@@ -418,39 +423,40 @@ if _HAS_TORCH:
         if not (len(b0_list) == len(b1_list) == len(u_list)) or len(b0_list) == 0:
             raise ValueError("Expected non-empty equal-length view belief lists.")
 
-        prod_b0_u = torch.ones_like(b0_list[0], dtype=torch.float32)
-        prod_b1_u = torch.ones_like(b1_list[0], dtype=torch.float32)
-        prod_u = torch.ones_like(u_list[0], dtype=torch.float32)
+        with _disable_autocast(b0_list[0].device):
+            prod_b0_u = torch.ones_like(b0_list[0], dtype=torch.float32)
+            prod_b1_u = torch.ones_like(b1_list[0], dtype=torch.float32)
+            prod_u = torch.ones_like(u_list[0], dtype=torch.float32)
 
-        for b0, b1, u in zip(b0_list, b1_list, u_list):
-            b0_f = b0.float()
-            b1_f = b1.float()
-            u_f = u.float()
-            prod_b0_u = prod_b0_u * (b0_f + u_f)
-            prod_b1_u = prod_b1_u * (b1_f + u_f)
-            prod_u = prod_u * u_f
+            for b0, b1, u in zip(b0_list, b1_list, u_list):
+                b0_f = b0.float()
+                b1_f = b1.float()
+                u_f = u.float()
+                prod_b0_u = prod_b0_u * (b0_f + u_f)
+                prod_b1_u = prod_b1_u * (b1_f + u_f)
+                prod_u = prod_u * u_f
 
-        m0 = (prod_b0_u - prod_u).clamp(min=0.0, max=1.0)
-        m1 = (prod_b1_u - prod_u).clamp(min=0.0, max=1.0)
-        mu = prod_u.clamp(min=0.0, max=1.0)
-        non_conflict = m0 + m1 + mu
-        k_total = (1.0 - non_conflict).clamp(min=0.0, max=1.0)
+            m0 = (prod_b0_u - prod_u).clamp(min=0.0, max=1.0)
+            m1 = (prod_b1_u - prod_u).clamp(min=0.0, max=1.0)
+            mu = prod_u.clamp(min=0.0, max=1.0)
+            non_conflict = m0 + m1 + mu
+            k_total = (1.0 - non_conflict).clamp(min=0.0, max=1.0)
 
-        denom = non_conflict.clamp(min=eps)
-        total_conflict = non_conflict < eps
-        b0_cur = torch.where(total_conflict, torch.zeros_like(m0), m0 / denom)
-        b1_cur = torch.where(total_conflict, torch.zeros_like(m1), m1 / denom)
-        u_cur = torch.where(total_conflict, torch.ones_like(mu), mu / denom)
+            denom = non_conflict.clamp(min=eps)
+            total_conflict = non_conflict < eps
+            b0_cur = torch.where(total_conflict, torch.zeros_like(m0), m0 / denom)
+            b1_cur = torch.where(total_conflict, torch.zeros_like(m1), m1 / denom)
+            u_cur = torch.where(total_conflict, torch.ones_like(mu), mu / denom)
 
-        total = (b0_cur + b1_cur + u_cur).clamp(min=eps)
-        b0_cur = (b0_cur / total).clamp(min=0.0, max=1.0)
-        b1_cur = (b1_cur / total).clamp(min=0.0, max=1.0)
-        b_sum = b0_cur + b1_cur
-        over = b_sum > 1.0
-        b0_cur = torch.where(over, b0_cur / b_sum.clamp(min=eps), b0_cur)
-        b1_cur = torch.where(over, b1_cur / b_sum.clamp(min=eps), b1_cur)
-        u_cur = (1.0 - b0_cur - b1_cur).clamp(min=0.0, max=1.0)
-        return b0_cur, b1_cur, u_cur, k_total
+            total = (b0_cur + b1_cur + u_cur).clamp(min=eps)
+            b0_cur = (b0_cur / total).clamp(min=0.0, max=1.0)
+            b1_cur = (b1_cur / total).clamp(min=0.0, max=1.0)
+            b_sum = b0_cur + b1_cur
+            over = b_sum > 1.0
+            b0_cur = torch.where(over, b0_cur / b_sum.clamp(min=eps), b0_cur)
+            b1_cur = torch.where(over, b1_cur / b_sum.clamp(min=eps), b1_cur)
+            u_cur = (1.0 - b0_cur - b1_cur).clamp(min=0.0, max=1.0)
+            return b0_cur, b1_cur, u_cur, k_total
 
     def _safe_match_dtype(x: torch.Tensor, ref_weight: torch.Tensor) -> torch.Tensor:
         # CPU nn.Linear never supports float16 (neither under bf16 autocast nor FP32).
@@ -773,34 +779,37 @@ if _HAS_TORCH:
                     v = self.w_v(h_kam).view(bsz, l_k, h_cnt, h_dim).transpose(1, 2)  # [B, H, L_k, Dh]
                     has_kam = kam_mask_bool.any(dim=1)  # [B]
 
-                    # Standard row-sum-to-1 Softmax cross-attention in float32 (NaN-safe when L_k == 0)
-                    scores = torch.matmul(q.float(), k.float().transpose(-2, -1)) * self.scale
-                    safe_scores = scores.masked_fill(~kam_mask_bool[:, None, None, :], -1e9)
-                    attn = torch.softmax(safe_scores, dim=-1)
-                    attn = attn * kam_mask_bool[:, None, None, :].float()
-                    attn = attn / attn.sum(dim=-1, keepdim=True).clamp(min=1e-6)
-                    attn = torch.where(
-                        has_kam[:, None, None, None],
-                        attn,
-                        torch.zeros_like(attn),
-                    )
-
-                    ctx_heads = torch.matmul(attn, v.float())  # [B, H, L_m, Dh]; strictly 0 when L_k == 0
-                    ctx_flat = ctx_heads.transpose(1, 2).contiguous().view(bsz, l_m, self.hidden_dim)
+                    # Standard row-sum-to-1 Softmax cross-attention strictly in FP32 (autocast disabled
+                    # so `matmul` never downcasts to FP16 and overflows `-1e9` in `masked_fill`)
+                    with _disable_autocast(e_mda.device):
+                        scores = torch.matmul(q.float(), k.float().transpose(-2, -1)) * self.scale
+                        safe_scores = scores.float().masked_fill(~kam_mask_bool[:, None, None, :], -1e9)
+                        attn = torch.softmax(safe_scores, dim=-1)
+                        attn = attn * kam_mask_bool[:, None, None, :].float()
+                        attn = attn / attn.sum(dim=-1, keepdim=True).clamp(min=1e-6)
+                        attn = torch.where(
+                            has_kam[:, None, None, None],
+                            attn,
+                            torch.zeros_like(attn),
+                        )
+                        ctx_heads = torch.matmul(attn, v.float())  # [B, H, L_m, Dh]; strictly 0 when L_k == 0
+                        ctx_flat = ctx_heads.transpose(1, 2).contiguous().view(bsz, l_m, self.hidden_dim)
                     ctx_flat = _safe_match_dtype(ctx_flat, self.w_o.weight)
                     ctx = self.w_o(ctx_flat)  # bias=False => identically zero vector when L_k == 0
 
                 h_seq = self.attn_norm(h_mda + self.attn_drop(ctx))
                 h_seq = self.ffn_norm(h_seq + self.ffn(h_seq))
 
-                # HAN-style masked attention pooling over MD&A segments (safe when L_m == 0)
-                pool_scores = self.attn_pool(h_seq).squeeze(-1).float()
-                has_mda = mda_mask_bool.any(dim=1)
-                pool_scores = pool_scores.masked_fill(~mda_mask_bool, -1e9)
-                pool_w = torch.softmax(pool_scores, dim=-1) * mda_mask_bool.float()
-                pool_w = pool_w / pool_w.sum(dim=-1, keepdim=True).clamp(min=1e-6)
-                pool_w = torch.where(has_mda.unsqueeze(1), pool_w, torch.zeros_like(pool_w))
-                z_txt = torch.bmm(pool_w.unsqueeze(1), h_seq.float()).squeeze(1)
+                # HAN-style masked attention pooling over MD&A segments strictly in FP32 (safe when L_m == 0)
+                pool_raw = self.attn_pool(h_seq).squeeze(-1)
+                with _disable_autocast(e_mda.device):
+                    pool_scores = pool_raw.float()
+                    has_mda = mda_mask_bool.any(dim=1)
+                    pool_scores = pool_scores.masked_fill(~mda_mask_bool, -1e9)
+                    pool_w = torch.softmax(pool_scores, dim=-1) * mda_mask_bool.float()
+                    pool_w = pool_w / pool_w.sum(dim=-1, keepdim=True).clamp(min=1e-6)
+                    pool_w = torch.where(has_mda.unsqueeze(1), pool_w, torch.zeros_like(pool_w))
+                    z_txt = torch.bmm(pool_w.unsqueeze(1), h_seq.float()).squeeze(1)
 
             x_tab = torch.cat([x_fin.float(), x_gov.float()], dim=-1)
             x_tab = _safe_match_dtype(x_tab, self.tab_encoder[0].weight)
