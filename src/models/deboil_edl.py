@@ -1,25 +1,28 @@
-"""DeBoil-EDL v4: Hierarchical Semantic Decoupling, Certainty-Attenuated Corroboration & Conflict-Aware Evidential Fusion.
+"""DeBoil-EDL v5: Decoupled Dual-Path Evidential & Cross-Modal Corroboration Architecture.
 
-v4 upgrades over v3 (strictly Out-of-Time, zero test leakage, zero re-encoding, ~2.0M params):
-1. Dual-Channel Narrative Text View (`mis`): pairs Shared Siamese Risk Projection Adapter
-   + Multi-Head Null-Sink Cross-Document Attention (`num_heads=4`, native `L_k=0`) and
-   parameter-free geometric risk-omission descriptors with a NaN-safe Global Narrative
-   Summary projection over masked mean-pooled `(e_mda, e_kam_spec)`, preserving both
-   cross-document omission gaps AND direct global disclosure semantics.
-2. Tabular Periodic Numerical Embeddings (Gorishniy et al., NeurIPS 2022) + DCN-v2
-   multiplicative CrossNet + SwiGLU Gated Residual blocks for financial (28-d) and
-   governance (10-d) views.
-3. Three-View Synchronous Symmetric Yager Subjective Logic Fusion in strict FP32
-   (autocast-disabled) with learnable reliability discounting (`tau_v > 0`) and Josang
-   (2016) empirical base-rate projection (`b1 + a * u`), preventing Dempster conflict
-   collapse.
-4. Certainty-Attenuated Cross-Modal Corroboration Residual (`cross_modal_synergy`):
-   captures conditional `Text x Financial x Governance` risk interactions (aligned with
-   CSA 1315 / ISA 315 corroboration) while attenuating extrapolation under high detached
-   epistemic uncertainty `u_fused.detach()`, alongside the monotonic non-negative
-   Directional Audit Conflict Gate (`w_c >= 0`).
-5. Calibrated BCE + gentle Pairwise Top-Push Ranking + Dirichlet Bayes Risk + annealed KL
-   + train-only `CRID` 6-class auxiliary head (physically removed before Val/Test).
+v5 resolves gradient interference between per-view Dirichlet belief supervision and
+cross-modal risk corroboration (strictly Out-of-Time, zero test leakage, zero re-encoding):
+1. Path A — Structured 3-View Evidential Core (`mis`, `fin`, `gov`):
+   - View 1 (`mis`): Shared Siamese Risk Projection Adapter (`1024 -> 256`) + Multi-Head
+     Null-Sink Cross-Document Attention (`num_heads=4`, native `L_k=0`) + parameter-free
+     geometric risk-omission descriptors + boilerplate rates `(rho_self, rho_peer)` +
+     train-only CRID 6-class auxiliary head (physically removed before Val/Test).
+   - View 2 (`fin`) & View 3 (`gov`): Periodic Numerical Embeddings (PLR) + DCN-v2 CrossNet
+     + SwiGLU Gated Residual blocks + cross-tabular joint interaction gate.
+   - Synchronous Symmetric Yager Subjective Logic Fusion in strict FP32 (preventing Dempster
+     conflict collapse) + Josang (2016) prior projection + monotonic Directional Audit
+     Conflict Gate (`w_c >= 0`), producing `logit_ev`, `u_fused`, `k_total`, and `c_vec`.
+2. Path B — Dedicated Cross-Modal Corroboration Pathway (`corrob_net`):
+   - Takes `[x_fin(28), x_gov(10), mda_mean(1024), kam_spec_mean(1024), rho_self(1),
+     rho_peer(1), a_null_mean.detach()(1), geom_stats(4)]` (`2093-d`) into a clean
+     pre-norm Residual MLP trained with pure calibrated BCE (`L_corrob`), completely
+     isolated from Dirichlet/KL/CRID gradient interference so noisy standalone `b0_mis`
+     can never veto sharp governance/financial red flags.
+3. Uncertainty-Adaptive Convex Mixing Gate (`final_logit`):
+   - Combines `logit_ev.detach()` and `logit_corrob.detach()` via bounded epistemic gate
+     `alpha_ev = 0.25 + 0.40 * sigmoid(beta_0 + softplus(beta_1) * (u_fused.detach() - 0.15))`
+     in `[0.25, 0.65]`, shifting trust toward the conflict-aware Yager evidential core
+     when inter-view conflict rises while preserving sharp corroboration under consensus.
 """
 
 from __future__ import annotations
@@ -61,7 +64,7 @@ class DeBoilEDLConfig:
     aux_dim: int = 6
     num_freqs: int = 8
     dropout: float = 0.2
-    text_dropout: float = 0.30
+    text_dropout: float = 0.35
     tabular_dropout: float = 0.15
     base_rate: float = 0.118  # Empirical Train positive rate prior `a` in Josang (2016)
     ablation: str = "full"
@@ -575,14 +578,15 @@ class _CorroborationResBlock(nn.Module):
 
 
 class DeBoilEDL(nn.Module):
-    """Main `DeBoil-EDL` v4 model: Dual-Channel Narrative, PLR-CrossNet, Yager EDL & Cross-Modal Corroboration."""
+    """Main `DeBoil-EDL` v5 model: Decoupled 3-View Yager Evidential Core + Cross-Modal Corroboration."""
 
     def __init__(self, config: Optional[DeBoilEDLConfig] = None) -> None:
         super().__init__()
         self.config = config or DeBoilEDLConfig()
         c = self.config
 
-        # View 1: Dual-Channel Narrative Text View (`mis` = Null-Sink Omission + Global Semantics)
+        # --- Path A: Structured 3-View Evidential Core ---
+        # View 1: Text cross-document misalignment (`mis`)
         if c.use_text_view:
             self.text_adapter = SharedSiameseRiskAdapter(c.emb_dim, c.hidden_dim, c.text_dropout)
             self.cross_attn = NullSinkCrossAttention(
@@ -591,24 +595,13 @@ class DeBoilEDL(nn.Module):
                 dropout=c.text_dropout,
                 use_null_sink=c.use_null_sink,
             )
-            # Global narrative summary projection over masked mean-pooled [e_mda_mean; e_kam_spec_mean]
-            # (shared with Cross-Modal Corroboration first layer to prevent parameter duplication)
-            self.global_text_proj = nn.Linear(c.emb_dim * 2, c.hidden_dim)
-            self.global_text_norm = nn.LayerNorm(c.hidden_dim)
-            self.global_text_act = nn.GELU()
-            self.global_text_drop = nn.Dropout(c.text_dropout)
-
-            # [NullSinkPool(D); GlobalTxt(D); rho_self; rho_peer; a_null; geom_stats(4)]
-            self.mis_dim = c.hidden_dim * 2 + 7
+            # [NullSinkPool(D); rho_self; rho_peer; a_null; raw_div_mean; raw_div_max; kam_energy; lk_is_zero]
+            self.mis_dim = c.hidden_dim + 7
             self.mis_head = EvidenceHead(self.mis_dim, c.hidden_dim // 2, c.text_dropout)
-            self.raw_tau_mis = nn.Parameter(torch.tensor(0.15, dtype=torch.float32))
+            self.raw_tau_mis = nn.Parameter(torch.tensor(-0.45, dtype=torch.float32))
         else:
             self.text_adapter = None
             self.cross_attn = None
-            self.global_text_proj = None
-            self.global_text_norm = None
-            self.global_text_act = None
-            self.global_text_drop = None
             self.mis_dim = 0
             self.mis_head = None
             self.register_parameter("raw_tau_mis", None)
@@ -647,40 +640,8 @@ class DeBoilEDL(nn.Module):
             self.gov_head = None
             self.register_parameter("raw_tau_gov", None)
 
-        # Certainty-Attenuated Cross-Modal Corroboration Residual (`Text x Financial x Governance`)
-        if c.use_cross_modal_synergy and c.use_text_view and c.use_fin_view and c.use_gov_view:
-            # Additive pre-activation fusion with shared `global_text_proj`:
-            #   W_txt([mda_mean; kam_mean]) + W_tab([x_fin; x_gov; z_fin; z_gov]) + W_mis([pooled_mis; scalars(7)])
-            # Mathematically contains Concat-MLP as a special case while enriching it with Null-Sink & PLR.
-            self.syn_tab_proj = nn.Linear(c.fin_dim + c.gov_dim + 192 + 96, c.hidden_dim, bias=False)
-            self.syn_mis_proj = nn.Linear(c.hidden_dim + 7, c.hidden_dim, bias=False)
-            self.syn_in_norm = nn.LayerNorm(c.hidden_dim)
-            self.syn_in_act = nn.GELU()
-            self.syn_in_drop = nn.Dropout(c.text_dropout)
-            self.syn_blocks = nn.ModuleList(
-                [_CorroborationResBlock(c.hidden_dim, dropout=c.text_dropout) for _ in range(2)]
-            )
-            self.syn_head = nn.Sequential(
-                nn.LayerNorm(c.hidden_dim),
-                nn.Linear(c.hidden_dim, c.hidden_dim // 2),
-                nn.GELU(),
-                nn.Dropout(c.text_dropout * 0.8),
-                nn.Linear(c.hidden_dim // 2, 1),
-            )
-            self.raw_syn_scale = nn.Parameter(torch.tensor(0.4, dtype=torch.float32))
-            self.raw_u_damp = nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
-            self.tab_joint_gate = None
-        elif c.use_fin_view and c.use_gov_view:
-            # Tabular-only joint interaction gate (used in `tabular_only` and `wo_cross_modal_synergy`)
-            self.syn_tab_proj = None
-            self.syn_mis_proj = None
-            self.syn_in_norm = None
-            self.syn_in_act = None
-            self.syn_in_drop = None
-            self.syn_blocks = None
-            self.syn_head = None
-            self.register_parameter("raw_syn_scale", None)
-            self.register_parameter("raw_u_damp", None)
+        # Cross-tabular nonlinear interaction gate (Path A)
+        if c.use_fin_view and c.use_gov_view:
             self.tab_joint_gate = nn.Sequential(
                 nn.Linear(192 + 96, 128),
                 nn.LayerNorm(128),
@@ -689,15 +650,6 @@ class DeBoilEDL(nn.Module):
                 nn.Linear(128, 1),
             )
         else:
-            self.syn_tab_proj = None
-            self.syn_mis_proj = None
-            self.syn_in_norm = None
-            self.syn_in_act = None
-            self.syn_in_drop = None
-            self.syn_blocks = None
-            self.syn_head = None
-            self.register_parameter("raw_syn_scale", None)
-            self.register_parameter("raw_u_damp", None)
             self.tab_joint_gate = None
 
         # Subjective Logic prior base rate `a = sigmoid(raw_base_rate)` (Josang, 2016)
@@ -723,6 +675,38 @@ class DeBoilEDL(nn.Module):
         else:
             self.aux_head = None
 
+        # --- Path B: Dedicated Cross-Modal Corroboration Pathway (zero shared weights with mis_head) ---
+        if c.use_cross_modal_synergy and c.use_text_view and c.use_fin_view and c.use_gov_view:
+            # Input: [x_fin(28); x_gov(10); mda_mean(1024); kam_mean(1024); rho_s(1); rho_p(1); a_null(1); geom(4)]
+            corrob_in_dim = c.fin_dim + c.gov_dim + c.emb_dim * 2 + 7
+            self.corrob_in_linear = nn.Linear(corrob_in_dim, c.hidden_dim)
+            self.corrob_in_norm = nn.LayerNorm(c.hidden_dim)
+            self.corrob_in_act = nn.GELU()
+            self.corrob_in_drop = nn.Dropout(0.30)
+            self.corrob_blocks = nn.ModuleList(
+                [_CorroborationResBlock(c.hidden_dim, dropout=0.30) for _ in range(2)]
+            )
+            self.corrob_head = nn.Sequential(
+                nn.LayerNorm(c.hidden_dim),
+                nn.Linear(c.hidden_dim, c.hidden_dim // 2),
+                nn.GELU(),
+                nn.Dropout(0.24),
+                nn.Linear(c.hidden_dim // 2, 1),
+            )
+            # Bounded uncertainty-adaptive convex gate: alpha_ev in [0.25, 0.65]
+            # Higher epistemic conflict u_fused shifts more weight to the Yager Evidential Core.
+            self.raw_gate_b0 = nn.Parameter(torch.tensor(-0.45, dtype=torch.float32))
+            self.raw_gate_b1 = nn.Parameter(torch.tensor(0.50, dtype=torch.float32))
+        else:
+            self.corrob_in_linear = None
+            self.corrob_in_norm = None
+            self.corrob_in_act = None
+            self.corrob_in_drop = None
+            self.corrob_blocks = None
+            self.corrob_head = None
+            self.register_parameter("raw_gate_b0", None)
+            self.register_parameter("raw_gate_b1", None)
+
         self._aux_stripped = False
 
     def strip_aux_head(self) -> None:
@@ -742,15 +726,12 @@ class DeBoilEDL(nn.Module):
         return sum(p.numel() for p in self.parameters())
 
     def parameter_groups(self, base_lr: float, weight_decay: float = 1e-2) -> list[dict]:
-        """Differential LR & weight decay on high-dim text projections vs. tabular/synergy layers."""
+        """Differential LR & stronger WD on high-dim segment attention; standard LR/WD on tabular & corroboration."""
         text_params, other_params = [], []
         for name, param in self.named_parameters():
             if not param.requires_grad:
                 continue
-            if any(
-                k in name
-                for k in ("text_adapter", "cross_attn", "global_text_", "mis_head", "aux_head")
-            ):
+            if any(k in name for k in ("text_adapter", "cross_attn", "mis_head", "aux_head")):
                 text_params.append(param)
             else:
                 other_params.append(param)
@@ -759,8 +740,8 @@ class DeBoilEDL(nn.Module):
             groups.append(
                 {
                     "params": text_params,
-                    "lr": base_lr * 0.75,
-                    "weight_decay": max(weight_decay * 2.0, 2e-2),
+                    "lr": base_lr * 0.5,
+                    "weight_decay": max(weight_decay * 3.0, 3e-2),
                 }
             )
         if other_params:
@@ -790,27 +771,22 @@ class DeBoilEDL(nn.Module):
         z_gov: Optional[torch.Tensor] = None
         a_null_per_seg: Optional[torch.Tensor] = None
         a_null_mean: Optional[torch.Tensor] = None
-        global_txt_linear: Optional[torch.Tensor] = None
-        mis_omission_feat: Optional[torch.Tensor] = None
+        geom_stats: Optional[torch.Tensor] = None
+        rho_s_eff: Optional[torch.Tensor] = None
+        rho_p_eff: Optional[torch.Tensor] = None
+        mda_mask_bool = mda_mask.bool()
+        kam_mask_bool = kam_mask.bool()
 
-        # --- View 1: Dual-Channel Narrative Text Misalignment ---
+        # --- Path A, View 1: Text Misalignment ---
         if (
             c.use_text_view
             and self.text_adapter is not None
             and self.cross_attn is not None
-            and self.global_text_proj is not None
-            and self.global_text_norm is not None
-            and self.global_text_act is not None
-            and self.global_text_drop is not None
             and self.mis_head is not None
         ):
-            mda_mask_bool = mda_mask.bool()
-            kam_mask_bool = kam_mask.bool()
             geom_stats = compute_geometric_misalignment_stats(
                 e_mda, mda_mask_bool, e_kam_spec, kam_mask_bool
             )
-
-            # NaN-safe pre-projection masking for segment-level Null-Sink cross-attention
             e_mda_in = _safe_match_dtype(e_mda, self.text_adapter.shared_proj.weight)
             e_mda_in = torch.where(mda_mask_bool.unsqueeze(-1), e_mda_in, torch.zeros_like(e_mda_in))
             e_kam_in = _safe_match_dtype(e_kam_spec, self.text_adapter.shared_proj.weight)
@@ -821,38 +797,26 @@ class DeBoilEDL(nn.Module):
             pooled_mis, a_null_per_seg, a_null_mean = self.cross_attn(
                 h_mda, mda_mask_bool, h_kam, kam_mask_bool
             )
-
-            # Global masked mean-pooled narrative semantics (preserving direct BGE-M3 signal)
-            mda_mean = _pool_masked_mean_fp32(e_mda, mda_mask_bool)
-            kam_mean = _pool_masked_mean_fp32(e_kam_spec, kam_mask_bool)
-            raw_txt_pair = torch.cat([mda_mean, kam_mean], dim=-1)
-            raw_txt_pair = _safe_match_dtype(raw_txt_pair, self.global_text_proj.weight)
-            global_txt_linear = self.global_text_proj(raw_txt_pair)
-            h_global_txt = self.global_text_drop(
-                self.global_text_act(self.global_text_norm(global_txt_linear))
-            )
-
-            rho_s = (
+            rho_s_eff = (
                 rho_self_mean.float()
                 if c.use_rho_self
                 else torch.zeros_like(rho_self_mean, dtype=torch.float32)
             )
-            rho_p = (
+            rho_p_eff = (
                 rho_peer_mean.float()
                 if c.use_rho_peer
                 else torch.zeros_like(rho_peer_mean, dtype=torch.float32)
             )
-            mis_omission_feat = torch.cat(
+            z_mis = torch.cat(
                 [
                     pooled_mis.float(),
-                    rho_s.unsqueeze(-1),
-                    rho_p.unsqueeze(-1),
+                    rho_s_eff.unsqueeze(-1),
+                    rho_p_eff.unsqueeze(-1),
                     a_null_mean.float().unsqueeze(-1),
                     geom_stats.float(),
                 ],
                 dim=-1,
             )
-            z_mis = torch.cat([mis_omission_feat, h_global_txt.float()], dim=-1)
             z_mis_in = _safe_match_dtype(z_mis, self.mis_head.net[0].weight)
             logits_mis = self.mis_head(z_mis_in)
             alpha_mis, b0_mis, b1_mis, u_mis = evidence_to_opinion(
@@ -864,7 +828,7 @@ class DeBoilEDL(nn.Module):
             views_u.append(u_mis)
             view_opinions["mis"] = {"alpha": alpha_mis, "b0": b0_mis, "b1": b1_mis, "u": u_mis}
 
-        # --- View 2: Financial Ratios ---
+        # --- Path A, View 2: Financial Ratios ---
         if c.use_fin_view and self.fin_encoder is not None and self.fin_head is not None:
             z_fin = self.fin_encoder(x_fin)
             logits_fin = self.fin_head(z_fin)
@@ -877,7 +841,7 @@ class DeBoilEDL(nn.Module):
             views_u.append(u_fin)
             view_opinions["fin"] = {"alpha": alpha_fin, "b0": b0_fin, "b1": b1_fin, "u": u_fin}
 
-        # --- View 3: Governance & Lagged Inquiry History ---
+        # --- Path A, View 3: Governance & Lagged Inquiry History ---
         if c.use_gov_view and self.gov_encoder is not None and self.gov_head is not None:
             z_gov = self.gov_encoder(x_gov)
             logits_gov = self.gov_head(z_gov)
@@ -890,7 +854,7 @@ class DeBoilEDL(nn.Module):
             views_u.append(u_gov)
             view_opinions["gov"] = {"alpha": alpha_gov, "b0": b0_gov, "b1": b1_gov, "u": u_gov}
 
-        # --- Evidential Fusion (strict FP32) ---
+        # --- Path A: Evidential Fusion (strict FP32) ---
         if len(views_b0) == 1:
             b0_fused, b1_fused, u_fused = views_b0[0], views_b1[0], views_u[0]
             k_total = torch.zeros_like(u_fused)
@@ -906,46 +870,14 @@ class DeBoilEDL(nn.Module):
         with _disable_autocast(u_fused.device):
             base_rate_a = torch.sigmoid(self.raw_base_rate.float())
             base_prob = (b1_fused + base_rate_a * u_fused).clamp(min=eps, max=1.0 - eps)
-            base_logit = torch.logit(base_prob, eps=eps)
+            logit_ev = torch.logit(base_prob, eps=eps)
 
-        # --- Certainty-Attenuated Cross-Modal Corroboration Residual ---
-        if (
-            self.syn_tab_proj is not None
-            and self.syn_mis_proj is not None
-            and self.syn_in_norm is not None
-            and self.syn_in_act is not None
-            and self.syn_in_drop is not None
-            and self.syn_blocks is not None
-            and self.syn_head is not None
-            and self.raw_syn_scale is not None
-            and self.raw_u_damp is not None
-            and global_txt_linear is not None
-            and mis_omission_feat is not None
-            and z_fin is not None
-            and z_gov is not None
-        ):
-            tab_cat = torch.cat([x_fin.float(), x_gov.float(), z_fin.float(), z_gov.float()], dim=-1)
-            tab_cat = _safe_match_dtype(tab_cat, self.syn_tab_proj.weight)
-            mis_cat = _safe_match_dtype(mis_omission_feat, self.syn_mis_proj.weight)
-            h_syn = (
-                global_txt_linear.float()
-                + self.syn_tab_proj(tab_cat).float()
-                + self.syn_mis_proj(mis_cat).float()
-            )
-            h_syn = self.syn_in_drop(self.syn_in_act(self.syn_in_norm(h_syn)))
-            for blk in self.syn_blocks:
-                h_syn = blk(h_syn)
-            syn_res = self.syn_head(h_syn).squeeze(-1).float()
-            # Detached epistemic uncertainty attenuation preserves u_fused calibration
-            u_damp = 0.5 * torch.sigmoid(self.raw_u_damp.float())
-            certainty_factor = (1.0 - u_damp * u_fused.detach()).clamp(min=0.5, max=1.0)
-            syn_scale = F.softplus(self.raw_syn_scale.float())
-            base_logit = base_logit + syn_scale * certainty_factor * syn_res
-        elif self.tab_joint_gate is not None and z_fin is not None and z_gov is not None:
+        # Cross-tabular nonlinear interaction residual inside Path A
+        if self.tab_joint_gate is not None and z_fin is not None and z_gov is not None:
             joint_res = self.tab_joint_gate(torch.cat([z_fin, z_gov], dim=-1)).squeeze(-1).float()
-            base_logit = base_logit + 0.35 * joint_res
+            logit_ev = logit_ev + 0.35 * joint_res
 
-        # --- Monotonic Directional Audit Conflict Gate ---
+        # Monotonic Directional Audit Conflict Gate inside Path A
         if self.raw_w_c is not None and {"mis", "fin", "gov"}.issubset(view_opinions.keys()):
             c_vec = torch.stack(
                 [
@@ -958,11 +890,59 @@ class DeBoilEDL(nn.Module):
             w_c = F.softplus(self.raw_w_c.float())
             with _disable_autocast(c_vec.device):
                 conflict_boost = torch.matmul(c_vec.float(), w_c.float())
-            final_logit = base_logit + conflict_boost
+            logit_ev = logit_ev + conflict_boost
         else:
-            c_vec = torch.zeros((base_logit.shape[0], 3), dtype=torch.float32, device=base_logit.device)
-            w_c = torch.zeros((3,), dtype=torch.float32, device=base_logit.device)
-            final_logit = base_logit
+            c_vec = torch.zeros((logit_ev.shape[0], 3), dtype=torch.float32, device=logit_ev.device)
+            w_c = torch.zeros((3,), dtype=torch.float32, device=logit_ev.device)
+
+        # --- Path B: Dedicated Cross-Modal Corroboration Pathway ---
+        logit_corrob: Optional[torch.Tensor] = None
+        alpha_ev: Optional[torch.Tensor] = None
+        if (
+            self.corrob_in_linear is not None
+            and self.corrob_in_norm is not None
+            and self.corrob_in_act is not None
+            and self.corrob_in_drop is not None
+            and self.corrob_blocks is not None
+            and self.corrob_head is not None
+            and self.raw_gate_b0 is not None
+            and self.raw_gate_b1 is not None
+            and a_null_mean is not None
+            and geom_stats is not None
+            and rho_s_eff is not None
+            and rho_p_eff is not None
+        ):
+            mda_mean = _pool_masked_mean_fp32(e_mda, mda_mask_bool)
+            kam_mean = _pool_masked_mean_fp32(e_kam_spec, kam_mask_bool)
+            corrob_x = torch.cat(
+                [
+                    x_fin.float(),
+                    x_gov.float(),
+                    mda_mean,
+                    kam_mean,
+                    rho_s_eff.unsqueeze(-1),
+                    rho_p_eff.unsqueeze(-1),
+                    a_null_mean.detach().float().unsqueeze(-1),
+                    geom_stats.float(),
+                ],
+                dim=-1,
+            )
+            corrob_x = _safe_match_dtype(corrob_x, self.corrob_in_linear.weight)
+            h_c = self.corrob_in_drop(
+                self.corrob_in_act(self.corrob_in_norm(self.corrob_in_linear(corrob_x)))
+            )
+            for blk in self.corrob_blocks:
+                h_c = blk(h_c)
+            logit_corrob = self.corrob_head(h_c).squeeze(-1).float()
+
+            # Uncertainty-Adaptive Convex Mixing Gate (detached pathways prevent co-adaptation)
+            with _disable_autocast(u_fused.device):
+                b1_pos = F.softplus(self.raw_gate_b1.float())
+                gate_raw = self.raw_gate_b0.float() + b1_pos * (u_fused.detach() - 0.15)
+                alpha_ev = 0.25 + 0.40 * torch.sigmoid(gate_raw)  # strictly in [0.25, 0.65]
+                final_logit = alpha_ev * logit_ev.detach() + (1.0 - alpha_ev) * logit_corrob.detach()
+        else:
+            final_logit = logit_ev
 
         prob = torch.sigmoid(final_logit)
 
@@ -975,6 +955,9 @@ class DeBoilEDL(nn.Module):
         out: Dict[str, Optional[torch.Tensor]] = {
             "prob": prob,
             "logit": final_logit,
+            "logit_ev": logit_ev,
+            "logit_corrob": logit_corrob,
+            "alpha_ev": alpha_ev,
             "b0_fused": b0_fused,
             "b1_fused": b1_fused,
             "u_fused": u_fused,
@@ -1055,20 +1038,41 @@ class DeBoilEDLLoss(nn.Module):
         inq_aux_mask: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         y = y_true.float().clamp(0.0, 1.0)
-        logit = outputs["logit"].float()  # type: ignore[union-attr]
+        final_logit = outputs["logit"].float()  # type: ignore[union-attr]
+        logit_ev = (
+            outputs["logit_ev"].float()
+            if outputs.get("logit_ev") is not None
+            else final_logit
+        )
+        logit_corrob = outputs.get("logit_corrob")
         views_alpha = outputs["views_alpha"] or []
 
         sample_w = torch.where(y > 0.5, self.pos_weight, 1.0)
 
-        # 1. Calibrated BCE
-        bce_loss = (
-            F.binary_cross_entropy_with_logits(logit, y, reduction="none") * sample_w
+        # 1. Path A (3-View Evidential Core): Calibrated BCE + Top-Push Ranking
+        bce_ev = (
+            F.binary_cross_entropy_with_logits(logit_ev, y, reduction="none") * sample_w
         ).mean()
+        rank_loss = (
+            pairwise_top_push_loss(logit_ev, y)
+            if self.rank_weight > 0.0
+            else torch.zeros((), dtype=torch.float32, device=y.device)
+        )
 
-        # 2. Pairwise top-push ranking loss (directly improves PR-AUC & P@100 / NDCG@100)
-        rank_loss = pairwise_top_push_loss(logit, y) if self.rank_weight > 0.0 else torch.zeros((), dtype=torch.float32, device=y.device)
+        # 2. Path B (Dedicated Cross-Modal Corroboration): Pure Calibrated BCE + Gate Loss
+        if logit_corrob is not None:
+            bce_corrob = (
+                F.binary_cross_entropy_with_logits(logit_corrob.float(), y, reduction="none")
+                * sample_w
+            ).mean()
+            bce_gate = (
+                F.binary_cross_entropy_with_logits(final_logit, y, reduction="none") * sample_w
+            ).mean()
+        else:
+            bce_corrob = torch.zeros((), dtype=torch.float32, device=y.device)
+            bce_gate = torch.zeros((), dtype=torch.float32, device=y.device)
 
-        # 3. Per-view Dirichlet Bayes risk + KL regularization
+        # 3. Per-view Dirichlet Bayes risk + KL regularization (Path A only)
         y_oh = torch.stack([1.0 - y, y], dim=-1)
         edl_risk_sum = torch.zeros((), dtype=torch.float32, device=y.device)
         kl_sum = torch.zeros((), dtype=torch.float32, device=y.device)
@@ -1095,7 +1099,7 @@ class DeBoilEDLLoss(nn.Module):
         anneal = min(1.0, float(epoch) / float(self.kl_anneal_epochs))
         kl_term = self.kl_lambda * anneal * kl_loss
 
-        # 4. Train-only CRID 6-class auxiliary BCE loss
+        # 4. Train-only CRID 6-class auxiliary BCE loss (Path A only)
         aux_loss = torch.zeros((), dtype=torch.float32, device=y.device)
         aux_logits = outputs.get("aux_logits")
         if (
@@ -1111,7 +1115,9 @@ class DeBoilEDLLoss(nn.Module):
             )
 
         total = (
-            bce_loss
+            bce_ev
+            + bce_corrob
+            + 0.5 * bce_gate
             + self.rank_weight * rank_loss
             + self.edl_weight * edl_risk
             + kl_term
@@ -1119,7 +1125,9 @@ class DeBoilEDLLoss(nn.Module):
         )
         return {
             "total": total,
-            "bce": bce_loss.detach(),
+            "bce": bce_ev.detach(),
+            "bce_corrob": bce_corrob.detach(),
+            "bce_gate": bce_gate.detach(),
             "rank": rank_loss.detach(),
             "edl_risk": edl_risk.detach(),
             "kl": kl_loss.detach(),

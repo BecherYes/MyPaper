@@ -588,7 +588,7 @@ def _format_sig_outputs(rows: List[Dict[str, Any]], out_dir: Path) -> None:
     _write_csv(rows, out_dir / "table2_significance.csv")
 
     md_lines = [
-        "### Paired Statistical Significance Tests (DeBoil-EDL v3 vs. Baselines on 2023–2024 Test Set)",
+        "### Paired Statistical Significance Tests (DeBoil-EDL vs. Baselines on 2023–2024 Test Set)",
         "",
         "| Eval Mode | Baseline | Δ PR-AUC (95% CI) | Bootstrap p-value | Δ AUROC | DeLong z-stat | DeLong p-value |",
         "| :--- | :--- | :---: | :---: | :---: | :---: | :---: |",

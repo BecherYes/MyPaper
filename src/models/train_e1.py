@@ -306,13 +306,13 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--weight-decay", type=float, default=1e-2)
     p.add_argument("--dropout", type=float, default=0.2)
     p.add_argument("--kl-lambda", type=float, default=0.05)
-    p.add_argument("--aux-gamma", type=float, default=0.15)
+    p.add_argument("--aux-gamma", type=float, default=0.20)
     p.add_argument("--patience", type=int, default=6)
     p.add_argument("--ablation", type=str, default="full", choices=list(ABLATION_CHOICES))
     p.add_argument("--use-refit-2024-labels", action="store_true")
     p.add_argument("--pos-weight", type=float, default=1.5, help="Positive class weight in BCE/EDL loss (mild to preserve calibration).")
-    p.add_argument("--edl-weight", type=float, default=0.15, help="Weight on per-view Dirichlet Bayes risk.")
-    p.add_argument("--rank-weight", type=float, default=0.08, help="Weight on pairwise top-push ranking loss.")
+    p.add_argument("--edl-weight", type=float, default=0.30, help="Weight on per-view Dirichlet Bayes risk (Path A).")
+    p.add_argument("--rank-weight", type=float, default=0.25, help="Weight on pairwise top-push ranking loss (Path A).")
     p.add_argument("--top-k-avg", type=int, default=3, help="Average weights of top-k Val PR-AUC epochs (1 disables averaging).")
     p.add_argument("--no-val-calibrate", action="store_true", help="Disable Val-only Platt temperature calibration.")
     p.add_argument("--run-baselines", action="store_true")
@@ -414,7 +414,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     model = DeBoilEDL(cfg).to(device)
     n_params = model.count_parameters(trainable_only=True)
     print(
-        f"[INFO] DeBoil-EDL v4 trainable parameters: {n_params:,} "
+        f"[INFO] DeBoil-EDL v5 trainable parameters: {n_params:,} "
         f"(has_aux_head={model.has_aux_head}, base_rate={train_base_rate:.4f})"
     )
 

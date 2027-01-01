@@ -257,6 +257,9 @@ def test_null_sink_lk_zero_boundary_and_backward() -> None:
         return_aux=True, return_details=True,
     )
     assert torch.isfinite(out_dirty["prob"]).all() and torch.isfinite(out_dirty["u_fused"]).all()
+    assert out_dirty["logit_ev"] is not None and out_dirty["logit_corrob"] is not None
+    assert out_dirty["alpha_ev"] is not None
+    assert ((out_dirty["alpha_ev"] >= 0.25) & (out_dirty["alpha_ev"] <= 0.65)).all()
 
     crit = DeBoilEDLLoss(pos_weight=5.0, kl_lambda=0.05, aux_gamma=0.2)
     losses = crit(out_dirty, y_true=y, epoch=1, y_inq_aux=y_inq, inq_aux_mask=inq_mask)
@@ -267,6 +270,13 @@ def test_null_sink_lk_zero_boundary_and_backward() -> None:
         for p in model.parameters()
     )
     assert has_nonzero_grad
+    assert any(
+        p.grad is not None and p.grad.abs().sum() > 0
+        for n, p in model.named_parameters()
+        if n.startswith("corrob_")
+    )
+    assert model.raw_gate_b0.grad is not None and torch.isfinite(model.raw_gate_b0.grad).all()
+    assert model.raw_gate_b1.grad is not None and torch.isfinite(model.raw_gate_b1.grad).all()
 
     # CUDA FP16 AMP forward + backward regression check for DeBoil-EDL v4
     if torch.cuda.is_available():
