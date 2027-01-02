@@ -1,44 +1,156 @@
 \documentclass[preprint,12pt,authoryear]{elsarticle}
 
-\usepackage{amssymb,amsmath,amsfonts}
+\usepackage{amssymb,amsmath,amsfonts,mathtools}
+\usepackage{lmodern}
+\usepackage{geometry}
+\geometry{margin=1in}
 \usepackage{booktabs}
 \usepackage{multirow}
+\usepackage{array}
 \usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{microtype}
 \usepackage{hyperref}
 
-% Target Venue Options:
-% - Decision Support Systems (DSS)
-% - Expert Systems with Applications (ESWA)
-% - International Journal of Accounting Information Systems (IJAIS)
-\journal{Decision Support Systems}
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue!60!black,
+    citecolor=blue!60!black,
+    urlcolor=blue!60!black,
+    pdftitle={Beyond Boilerplate Audits: Hierarchical Semantic Decoupling and Conflict-Aware Evidential Fusion for Financial Restatement Risk Prediction},
+    pdfauthor={Anonymous Author(s)}
+}
+\pdfstringdefDisableCommands{%
+  \def\corref#1{}%
+  \def\fnref#1{}%
+  \def\tnoteref#1{}%
+}
+
+% Dual-path figure & table resolution: works seamlessly both inside the local
+% repository (paper/main.tex -> ../results/...) and inside the self-contained
+% Overleaf submission bundle (main.tex -> results/...).
+\graphicspath{{results/figures/}{../results/figures/}}
+\newcommand{\inputtable}[1]{%
+  \IfFileExists{results/tables/#1}{\input{results/tables/#1}}{\input{../results/tables/#1}}%
+}
+% Exact locally scoped, nesting-safe box-capture + conditional \resizebox wrapper
+% for frozen wide tabulars lacking \resizebox (e.g., Table 5B) so they never
+% overflow \textwidth on A4 or US Letter without altering frozen results/tables/*.tex.
+\newsavebox{\deboiltablebox}
+\makeatletter
+\newcount\deboil@tabdepth
+\newcommand{\inputtablecompact}[1]{%
+  \begingroup
+  \global\deboil@tabdepth=\z@
+  \let\deboilorigtabular\tabular
+  \let\deboilorigendtabular\endtabular
+  \def\tabular{%
+    \global\advance\deboil@tabdepth\@ne
+    \ifnum\deboil@tabdepth=\@ne
+      \setbox\deboiltablebox\hbox\bgroup
+      \color@begingroup
+    \fi
+    \deboilorigtabular
+  }%
+  \def\endtabular{%
+    \deboilorigendtabular
+    \ifnum\deboil@tabdepth=\@ne
+      \color@endgroup
+      \egroup
+      \ifdim\wd\deboiltablebox>\textwidth
+        \resizebox{\textwidth}{!}{\usebox{\deboiltablebox}}%
+      \else
+        \usebox{\deboiltablebox}%
+      \fi
+    \fi
+    \global\advance\deboil@tabdepth\m@ne
+  }%
+  \inputtable{#1}%
+  \endgroup
+}
+\makeatother
+
+% Target Venue: Expert Systems with Applications (ESWA) / Decision Support Systems (DSS)
+\journal{Expert Systems with Applications}
 
 \begin{document}
 
 \begin{frontmatter}
 
-\title{[Working Title: Machine Learning / Deep Learning for Intelligent Auditing]}
+\title{Beyond Boilerplate Audits: Hierarchical Semantic Decoupling and Conflict-Aware Evidential Fusion for Financial Restatement Risk Prediction}
 
-\author[inst1]{Author Name}
-\affiliation[inst1]{organization={School of Auditing / Management},
+\author[inst1]{Anonymous Author(s)\corref{cor1}}
+\cortext[cor1]{Corresponding author. Affiliation details withheld for double-blind peer review.}
+\affiliation[inst1]{organization={School of Accounting and Auditing},
             country={China}}
 
 \begin{abstract}
-% Structured Abstract (~150-250 words): Background -> Auditing Gap -> Proposed ML/DL Framework -> Empirical Findings -> Practical Audit Implications
+Screening newly filed corporate annual reports for latent financial statement restatements under tight Certified Public Accountant (CPA) inspection budgets is undermined by three methodological failures: Key Audit Matter (KAM) boilerplate and embedding anisotropy, silent risk omissions where management discloses hazards in Management's Discussion and Analysis (MD\&A) without substantive auditor coverage (including statutory zero-KAM disclaimers), and uncertainty collapse when classical Dempster--Shafer fusion reconciles contradictory evidence views. We propose \textbf{DeBoil-EDL}, a point-in-time multimodal decision-support framework anchored at China's May~1 post-filing screening cutoff using strictly as-first-reported financial statements, prior-year ($t-1$) narrative references, and point-in-time label masking. DeBoil-EDL couples (i) training-centered anisotropy correction, prior-year two-stage Empirical Bayes hierarchical shrinkage, and non-negative cone second-order Gram--Schmidt orthogonal projection that guarantees exact energy-conserving boilerplate decoupling; (ii) a four-head \emph{Null-Sink} cross-document attention module that measures paragraph-level audit non-response escape rates, natively handles zero-KAM engagements, and leverages a train-only regulatory inquiry supervision head physically stripped at inference; and (iii) a permutation-invariant, denominator-free \emph{three-view simultaneous symmetric Yager fusion operator} paired with a monotonic directed audit conflict gate in a compact $1.56\text{M}$-parameter inference network. Across 35,313 Chinese A-share firm-years (2017--2024; 2023--2024 out-of-time test set, $N=10{,}421$, 851 restatements), DeBoil-EDL achieves leading PR-AUC ($0.2194 \pm 0.0072$), Recall@5\% ($0.1833$), Precision@100 ($0.4960 \pm 0.0089$), NDCG@100 ($0.5301 \pm 0.0125$, $+3.05$~percentage points over XGBoost), expected audit cost savings ($20.30\%$ at $10:1$ asymmetry), and a $39\times$ calibration error reduction over XGBoost ($\text{ECE}=0.0092$ vs.\ $0.3600$). On first-time offenders ($N=7{,}607$), DeBoil-EDL extends its NDCG@100 gain to $+5.48$~percentage points ($0.3725$ vs.\ $0.3177$). Epistemic uncertainty triage routes high-uncertainty cohorts to capture $75.3\%$ of all restatements (with the evidence-gap quadrant reaching a $19.32\%$ restatement rate, $2.37\times$ base rate), while four-cluster Group Shapley attributions and CSA~1504/1521 workpaper evidence cards surface concealed clean-opinion restatements for human CPA review.
 \end{abstract}
 
+\begin{highlights}
+\item Point-in-time DeBoil-EDL predicts restatements with zero look-ahead leakage.
+\item Prior-year EB shrinkage and cone Gram-Schmidt decouple KAM boilerplate.
+\item Null-Sink cross-attention detects silent MD\&A-KAM risk omissions and $L_k=0$.
+\item Symmetric Yager fusion maps inter-view conflict into calibrated uncertainty.
+\item Top-100 ranking (NDCG 0.5301), 0.0092 ECE, and CSA-aligned CPA triage cards.
+\end{highlights}
+
 \begin{keyword}
-Intelligent Auditing \sep Deep Learning \sep Decision Support \sep Explainable AI
+Financial restatement prediction \sep Key Audit Matters \sep Boilerplate decoupling \sep Evidential deep learning \sep Conflict-aware multimodal fusion \sep Explainable auditing
 \end{keyword}
 
 \end{frontmatter}
 
-% Split into modular files so parallel Git Worktrees never hit merge conflicts
 \input{sections/01_introduction}
 \input{sections/02_literature_review}
 \input{sections/03_methodology}
 \input{sections/04_experiments}
 \input{sections/05_discussion_implications}
 \input{sections/06_conclusion}
+
+\appendix
+\section{Model parameter audit and offline preprocessing ablation scope}\label{app:implementation}
+
+To ensure full architectural reproducibility and transparently address the footnote in Table~\ref{tab:ablation}, this appendix documents (i) the exact submodule-level trainable parameter inventory of \textbf{DeBoil-EDL} and (ii) the offline shared-bundle contract governing the two preprocessing ablation switches (\texttt{w/o EB Shrinkage}$^{\dagger}$ and \texttt{w/o Mean-Centering}$^{\dagger}$).
+
+\begin{table*}[t]
+\centering
+\footnotesize
+\caption{Exact layer-by-layer trainable parameter audit of \textbf{DeBoil-EDL} (\texttt{src/models/deboil\_edl.py}). Stripping the train-only CRID auxiliary head prior to validation and test inference leaves exactly $1{,}555{,}055$ active parameters.}
+\label{tab:param_audit}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}llrrl@{}}
+\toprule
+\textbf{Architectural Stage} & \textbf{Module / Parameter Group} & \textbf{Parameters} & \textbf{Infer Share (\%)} & \textbf{Core Specification} \\
+\midrule
+Cross-Document Text & Shared Siamese Risk Adapter & $263{,}424$ & $16.94$ & Shared Linear($1024 \to 256$) + dual LayerNorm \\
+ & Four-Head Null-Sink Cross-Attention & $756{,}481$ & $48.65$ & $H{=}4$, $d_k{=}64$, $\mathbf{k}_{\emptyset}$, gated diff + FFN + AttnPool \\
+ & Misalignment Evidence Head + $\tilde{\tau}_{\text{mis}}$ & $34{,}307$ & $2.21$ & MLP($263 \to 128 \to 2$) + reliability scalar ($1$) \\
+\midrule
+Financial View & Financial PLR-CrossNet Encoder & $353{,}696$ & $22.74$ & 28-d Fourier PLR ($K{=}8$) + $2\times$ DCN-v2 ($r{=}48$) + $2\times$ SwiGLU \\
+ & Financial Evidence Head + $\tilde{\tau}_{\text{fin}}$ & $18{,}915$ & $1.22$ & MLP($192 \to 96 \to 2$) + reliability scalar ($1$) \\
+\midrule
+Governance View & Governance PLR-CrossNet Encoder & $86{,}000$ & $5.53$ & 10-d Fourier PLR ($K{=}8$) + $2\times$ DCN-v2 ($r{=}32$) + $2\times$ SwiGLU \\
+ & Governance Evidence Head + $\tilde{\tau}_{\text{gov}}$ & $4{,}851$ & $0.31$ & MLP($96 \to 48 \to 2$) + reliability scalar ($1$) \\
+\midrule
+Evidential Fusion & Cross-Tabular Joint Residual Gate ($g_{\text{tab}}$) & $37{,}377$ & $2.40$ & MLP($288 \to 128 \to 1$) scaled by $0.35$ \\
+ & Prior Base Rate ($\tilde{a}$) + Conflict Weights ($\tilde{\mathbf{w}}_c$) & $4$ & $<0.01$ & $1$ base-rate logit + $3$ non-negative conflict weights \\
+\midrule
+\textbf{Inference Subtotal} & \textbf{Active Model after \texttt{strip\_aux\_head()}} & $\mathbf{1{,}555{,}055}$ & $\mathbf{100.00}$ & \textbf{Deployed at Validation \& Out-of-Time Test} \\
+\midrule
+Train-Only Firewall & CRID 6-Topic Auxiliary Head ($f_{\text{aux}}$) & $34{,}566$ & -- & MLP($263 \to 128 \to 6$), physically removed before Val/Test \\
+\midrule
+\textbf{Training Total} & \textbf{Complete Optimization Footprint} & $\mathbf{1{,}589{,}621}$ & -- & \textbf{Mean runtime $6.78\text{ s/epoch}$ (CUDA FP16 AMP)} \\
+\bottomrule
+\end{tabular}%
+}
+\par\vspace{4pt}
+\parbox{\textwidth}{\footnotesize \emph{Notes:} Frozen \texttt{BAAI/bge-m3} embeddings ($d_e=1024$) and non-parametric two-stage Empirical Bayes / Gram--Schmidt projections are precomputed once offline and contribute zero trainable parameters. Validation-only Platt calibration adds two frozen scalar post-processing parameters $(s_{\text{val}}, b_{\text{val}})$ fitted exclusively on 2022 validation logits.}
+\end{table*}
+
+\paragraph{Offline shared-bundle scope for \texttt{w/o EB Shrinkage}$^{\dagger}$ and \texttt{w/o Mean-Centering}$^{\dagger}$}
+To enforce strict reproducibility and dual-track hardware decoupling, the offline encoding pipeline freezes a single pre-decoupled representation tensor bundle (\texttt{shared\_bge\_m3\_2017\_2024.pt}) containing training-centered MD\&A vectors $\tilde{\mathbf{E}}_{i,t}^{M}$, already-decoupled idiosyncratic KAM vectors $\mathbf{E}_{i,t}^{\text{spec}}$, and boilerplate ratios $(\rho^{\text{self}}, \rho^{\text{peer}})$. Consequently, toggling the configuration flags \texttt{use\_eb\_shrinkage=False} or \texttt{use\_mean\_centering=False} inside the downstream training loop evaluates on this shared precomputed bundle without re-running the offline BGE-M3 encoding and Empirical Bayes projection stages, explaining why both rows in Table~\ref{tab:ablation} match the full model identically ($\Delta\text{PR-AUC} = +0.0000$). Quantifying preprocessing-stage sensitivity independently requires regenerating two dedicated offline tensor bundles: (1) an uncentered bundle omitting Eq.~\eqref{eq:mean_center} prior to Gram--Schmidt projection, and (2) an unshrunk peer-anchor bundle setting $m_1 = m_2 = 0$ in Eqs.~\eqref{eq:eb_stage1}--\eqref{eq:eb_stage2} with fallback masking on empty $(a,c,\tau)$ cells. In accordance with our zero-fabrication commitment, no synthetic preprocessing deltas are reported; these two dedicated offline bundle regenerations are recorded transparently as future engineering extensions in Section~\ref{sec:disc_limitations} and Section~\ref{sec:conclusion}.
 
 \bibliographystyle{elsarticle-harv}
 \bibliography{references}
