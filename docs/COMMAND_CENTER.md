@@ -13,7 +13,7 @@
 | **总指挥（主控台）** | `/Users/becher/Documents/Antigravity/MyPaper` | `main` | `cd75b7bf` | `AGENTS.md`、`docs/COMMAND_CENTER.md`、各分支集成合并、全仓备份推送 | 干净（同步完毕） |
 | **数据专席** | `.worktrees/wt-data` | `feat/data-pipeline` | `1331845b` | `src/data_pipeline/`、`notebooks/colab/01_*`、`tests/test_data_pipeline.py` | **100% 冻结**（v1.0 已合入 `main`） |
 | **文献专席** | `.worktrees/wt-lit` | `feat/lit-review` | `c8dddf45` | `paper/references.bib`、`docs/research/`、`paper/sections/01–02`（解冻前先合 `main`） | **95%**（已合入 `main`） |
-| **英文建模专席** | `.worktrees/wt-model` | `exp/model-core` | `dea06e59` | `src/models/`、`src/evaluation/`、`src/explainability/`、`notebooks/colab/02–03*`、`tests/test_models.py` | **v5 审稿防御补丁中 → 待 Colab 实跑** |
+| **英文建模专席** | `.worktrees/wt-model` | `exp/model-core` | `dea06e59` | `src/models/`、`src/evaluation/`、`src/explainability/`、`notebooks/colab/02–03*`、`tests/test_models.py` | **v5 审稿防御补丁已推送 → 待 Colab 实跑** |
 | **英文手稿专席** | `.worktrees/wt-paper` | `docs/manuscript` | `e39658df` | **仅限英文篇**：`paper/`、`results/tables/`、`results/figures/` | **已净化归位**（待 `paper_v5` 回来后重写 `01–06`） |
 | **中文论文专席** | `.worktrees/wt-cn-paper` | `feat/cn-core-paper` | *(新开会话绑定)* | **仅限中文篇**：`src/empirical_cn/`、`paper_cn/`、`results/tables_cn/`、`results/figures_cn/` | **v3.0 实证 100% 已提交，待正文回流定稿** |
 
@@ -48,10 +48,10 @@
 ### 轨道 B：英文 SCI/SSCI 篇 E1（`DeBoil-EDL` · 首投 *ESWA*）
 
 - [x] **4 个公平强基线补齐与 `v3/v4` 根因诊断**（明确 `Concat-MLP + Val Platt` 为最强基线 `PR-AUC 0.2303`；挖出 `26.35×` 冲突不确定性动态范围核心武器；完成解耦双路径 `v5` 初版 `bdcdbc3`）
-- [ ] **[P0 · 本轮立即执行] `wt-model` v5 审稿防御快补丁**：
-  1. 在 `deboil_edl.py` / `train_e1.py` / `export_paper_tables.py` 新增 `wo_adaptive_gate`（静态 `α=0.5` 融合对照）并打印 `alpha_ev` 分布及 `logit_ev` vs `logit_corrob` 标准差诊断；
+- [x] **[P0 · 已完成] `wt-model` v5 审稿防御快补丁**（已推 `origin/exp/model-core`）：
+  1. 在 `deboil_edl.py` / `train_e1.py` / `export_paper_tables.py` 新增 `wo_adaptive_gate`（静态 `α=0.5` 融合对照）并输出 Val/Test 上 `alpha_ev` 分布及两路 raw-logit 尺度/PR-AUC 诊断；
   2. 在 `02_e1_deboil_edl_train.ipynb` Cell 10 跳过 `wo_eb_shrinkage` / `wo_mean_centering` 2 组空跑消融（省 GPU），替换为 `wo_adaptive_gate`；
-  3. 更新 `plot_figures.py` Group Shapley 文本聚类标签（适配 v5 双路径）并推送 `origin/exp/model-core`。
+  3. 更新 `plot_figures.py` Group Shapley 文本聚类标签（适配 v5 双路径）并补齐 15 项本地单测验证。
 - [ ] **[P0 · 异步 Colab 实跑]** 运行 Colab Notebook `02`（Cell 1–4 `pytest` 全绿 → Cell 10 输出 `tables_v5`/`checkpoints_v5`）与 Notebook `03`（`MODEL_VERSION='v5'` 输出 `paper_v5`），将 `paper_v5` 同步回仓库供总指挥诊断。
 - [ ] **[P1 · 跨轨道排雷 & 真实数据层消融]**（视 `paper_v5` 成绩推进）：
   1. 落实 `docs/track_e1_linkage_memo.md`：修正 `paper/sections/03_methodology.tex:20` 将 992 条零 KAM 误述为 CSA 1504 法定无法表示意见的事实硬伤（实为 109 法定豁免 + 988 `FIN_Audit` 库缺失 + 4 清洁无 KAM）；
@@ -88,4 +88,4 @@
 
 ## 五、总指挥迭代日志（Changelog）
 
-- **2027-01-02**：完成全仓与 18 条历史对话首轮全景核查；归档根目录临时文件至 `_shared_data/archive_downloads/`、归档审稿报告至 `docs/reviews/`；拆分独立中文专席 `wt-cn-paper`（`feat/cn-core-paper` @ `fa27c59`），清除 60 个废止 Dec-2026 中文旧表、4 张旧图与 `wt-paper` 中 10 个 E1 越界文件；合并冻结分支至 `main`；建立本台账并更新 `AGENTS.md`；启动 `wt-model` v5 审稿防御快补丁。
+- **2027-01-02**：完成全仓与 18 条历史对话首轮全景核查；归档根目录临时文件至 `_shared_data/archive_downloads/`、归档审稿报告至 `docs/reviews/`；拆分独立中文专席 `wt-cn-paper`（`feat/cn-core-paper` @ `fa27c59`），清除 60 个废止 Dec-2026 中文旧表、4 张旧图与 `wt-paper` 中 10 个 E1 越界文件；合并冻结分支至 `main`；建立本台账并更新 `AGENTS.md`；完成并推送 `wt-model` v5 审稿防御快补丁（`wo_adaptive_gate` + 双路径尺度诊断 + 跳过 2 组空跑消融）。
