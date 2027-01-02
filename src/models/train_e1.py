@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 from scipy.optimize import minimize
+from scipy.stats import rankdata
 
 # Ensure repository root is on sys.path when invoked as `python src/models/train_e1.py`
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -30,6 +31,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from src.evaluation.metrics import (
+    average_precision_score_np,
     compute_all_metrics,
     export_results_table,
     find_best_f1_threshold,
@@ -65,6 +67,7 @@ except ImportError:  # pragma: no cover
         "wo_symmetric_yager",
         "wo_directional_conflict_gate",
         "wo_cross_modal_synergy",
+        "wo_adaptive_gate",
         "wo_crid_aux_head",
         "text_only",
         "tabular_only",
@@ -128,6 +131,7 @@ def predict_model(
     """Run inference on Val/Test using an eval-mode copy with aux head stripped."""
     model.eval()
     probs, logits, us, ks, c_vecs = [], [], [], [], []
+    logit_evs, logit_corrobs, alpha_evs = [], [], []
     ys = []
     for batch in loader:
         e_mda = batch["e_mda"].to(device, non_blocking=True)
@@ -158,9 +162,15 @@ def predict_model(
         us.append(out["u_fused"].detach().cpu().numpy())  # type: ignore[union-attr]
         ks.append(out["k_total"].detach().cpu().numpy())  # type: ignore[union-attr]
         c_vecs.append(out["conflict_vec"].detach().cpu().numpy())  # type: ignore[union-attr]
+        if out.get("logit_ev") is not None:
+            logit_evs.append(out["logit_ev"].detach().cpu().numpy())  # type: ignore[union-attr]
+        if out.get("logit_corrob") is not None:
+            logit_corrobs.append(out["logit_corrob"].detach().cpu().numpy())  # type: ignore[union-attr]
+        if out.get("alpha_ev") is not None:
+            alpha_evs.append(out["alpha_ev"].detach().cpu().numpy())  # type: ignore[union-attr]
         ys.append(batch["y"].numpy())
 
-    return {
+    res: Dict[str, np.ndarray] = {
         "y_true": np.concatenate(ys, axis=0),
         "prob": np.concatenate(probs, axis=0),
         "logit": np.concatenate(logits, axis=0),
@@ -168,6 +178,13 @@ def predict_model(
         "k_total": np.concatenate(ks, axis=0),
         "conflict_vec": np.concatenate(c_vecs, axis=0),
     }
+    if logit_evs:
+        res["logit_ev"] = np.concatenate(logit_evs, axis=0)
+    if logit_corrobs:
+        res["logit_corrob"] = np.concatenate(logit_corrobs, axis=0)
+    if alpha_evs:
+        res["alpha_ev"] = np.concatenate(alpha_evs, axis=0)
+    return res
 
 
 def fit_platt_calibration(val_logits: np.ndarray, val_y: np.ndarray) -> Tuple[float, float]:
@@ -191,6 +208,95 @@ def fit_platt_calibration(val_logits: np.ndarray, val_y: np.ndarray) -> Tuple[fl
 def apply_platt_calibration(logits: np.ndarray, scale: float, bias: float) -> np.ndarray:
     s = np.clip(scale * np.asarray(logits, dtype=np.float64) + bias, -30.0, 30.0)
     return (1.0 / (1.0 + np.exp(-s))).astype(np.float64)
+
+
+def _raw_logit_pr_auc(y_true: np.ndarray, logits: np.ndarray) -> float:
+    """Compute exact scale-invariant PR-AUC directly on raw logits without sigmoid clipping.
+
+    Uses tie-preserving rank normalization into `(0, 1)` so extreme or drifted logits
+    (e.g. `|logit| > 30`) never saturate or collapse top-k ties during diagnostics.
+    """
+    y = np.asarray(y_true, dtype=np.float64).reshape(-1)
+    z = np.asarray(logits, dtype=np.float64).reshape(-1)
+    if y.shape != z.shape:
+        raise ValueError(f"Shape mismatch: y_true={y.shape}, logits={z.shape}")
+    if len(y) == 0 or float(y.sum()) <= 0.0:
+        return 0.0
+    finite = np.isfinite(z)
+    if not finite.any():
+        scores = np.full(len(z), 0.5, dtype=np.float64)
+    else:
+        z_fin = z[finite]
+        lo = float(np.min(z_fin))
+        hi = float(np.max(z_fin))
+        span = max(hi - lo, 1.0)
+        z_clean = np.where(
+            np.isnan(z),
+            0.5 * (lo + hi),
+            np.where(np.isposinf(z), hi + span, np.where(np.isneginf(z), lo - span, z)),
+        )
+        scores = rankdata(z_clean, method="average") / float(len(z_clean) + 1)
+    return float(average_precision_score_np(y, scores))
+
+
+def compute_dual_path_diagnostics(pred: Dict[str, np.ndarray]) -> Dict[str, Optional[float]]:
+    """Compute v5 dual-path gate (`alpha_ev`) and per-path logit scale / standalone PR-AUC diagnostics."""
+    y_true = np.asarray(pred["y_true"], dtype=np.float64).reshape(-1)
+    diag: Dict[str, Optional[float]] = {
+        "alpha_ev_mean": None,
+        "alpha_ev_std": None,
+        "alpha_ev_min": None,
+        "alpha_ev_max": None,
+        "logit_ev_std": None,
+        "logit_ev_pr_auc": None,
+        "logit_corrob_std": None,
+        "logit_corrob_pr_auc": None,
+    }
+    if pred.get("alpha_ev") is not None and len(pred["alpha_ev"]) > 0:
+        a = np.asarray(pred["alpha_ev"], dtype=np.float64).reshape(-1)
+        diag["alpha_ev_mean"] = float(np.mean(a))
+        diag["alpha_ev_std"] = float(np.std(a))
+        diag["alpha_ev_min"] = float(np.min(a))
+        diag["alpha_ev_max"] = float(np.max(a))
+
+    if pred.get("logit_ev") is not None and len(pred["logit_ev"]) > 0:
+        l_ev = np.asarray(pred["logit_ev"], dtype=np.float64).reshape(-1)
+        diag["logit_ev_std"] = float(np.std(l_ev))
+        diag["logit_ev_pr_auc"] = _raw_logit_pr_auc(y_true, l_ev)
+
+    if pred.get("logit_corrob") is not None and len(pred["logit_corrob"]) > 0:
+        l_co = np.asarray(pred["logit_corrob"], dtype=np.float64).reshape(-1)
+        diag["logit_corrob_std"] = float(np.std(l_co))
+        diag["logit_corrob_pr_auc"] = _raw_logit_pr_auc(y_true, l_co)
+
+    return diag
+
+
+def _format_dual_path_diag(split_name: str, diag: Dict[str, Optional[float]]) -> str:
+    ev_std = diag["logit_ev_std"]
+    ev_ap = diag["logit_ev_pr_auc"]
+    ev_str = (
+        f"std={ev_std:.4f} PR-AUC={ev_ap:.4f}"
+        if ev_std is not None and ev_ap is not None
+        else "N/A"
+    )
+    if (
+        diag["alpha_ev_mean"] is not None
+        and diag["alpha_ev_std"] is not None
+        and diag["alpha_ev_min"] is not None
+        and diag["alpha_ev_max"] is not None
+        and diag["logit_corrob_std"] is not None
+        and diag["logit_corrob_pr_auc"] is not None
+    ):
+        return (
+            f"[DIAG {split_name}] alpha_ev: mean={diag['alpha_ev_mean']:.4f} "
+            f"std={diag['alpha_ev_std']:.4f} min={diag['alpha_ev_min']:.4f} "
+            f"max={diag['alpha_ev_max']:.4f} | "
+            f"logit_ev: {ev_str} | "
+            f"logit_corrob: std={diag['logit_corrob_std']:.4f} "
+            f"PR-AUC={diag['logit_corrob_pr_auc']:.4f}"
+        )
+    return f"[DIAG {split_name}] alpha_ev=N/A (Path B disabled) | logit_ev: {ev_str}"
 
 
 def run_tabular_baselines(
@@ -570,6 +676,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     best_threshold = find_best_f1_threshold(val_pred["y_true"], val_prob_cal)
     val_metrics = compute_all_metrics(val_pred["y_true"], val_prob_cal, threshold=best_threshold)
     test_metrics = compute_all_metrics(test_pred["y_true"], test_prob_cal, threshold=best_threshold)
+    val_diag = compute_dual_path_diagnostics(val_pred)
+    test_diag = compute_dual_path_diagnostics(test_pred)
     triage = triage_quadrant_summary(
         test_pred["y_true"],
         test_pred["u_fused"],
@@ -601,6 +709,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "params": n_params,
             "elapsed_s": mean_ep_s,
             **val_metrics,
+            **val_diag,
         }
     )
     rows.append(
@@ -612,6 +721,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "params": n_params,
             "elapsed_s": mean_ep_s,
             **test_metrics,
+            **test_diag,
         }
     )
 
@@ -624,8 +734,24 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     triage_path = out_dir / f"{tag}_triage.json"
     triage_path.write_text(json.dumps(triage, indent=2, ensure_ascii=False), encoding="utf-8")
+    diag_path = out_dir / f"{tag}_diag.json"
+    diag_path.write_text(
+        json.dumps(
+            {
+                "ablation": args.ablation,
+                "seed": args.seed,
+                "val": val_diag,
+                "test": test_diag,
+            },
+            indent=2,
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
 
     print(f"[DONE] Saved metrics -> {out_dir / tag}.csv")
+    print(_format_dual_path_diag("VAL", val_diag))
+    print(_format_dual_path_diag("TEST", test_diag))
     print(f"[TEST] PR-AUC={test_metrics['pr_auc']:.4f} | AUROC={test_metrics['auroc']:.4f} | "
           f"R@5%={test_metrics['recall_at_5pct']:.4f} | R@10%={test_metrics['recall_at_10pct']:.4f} | "
           f"P@100={test_metrics['precision_at_100']:.4f} | NDCG@100={test_metrics['ndcg_at_100']:.4f} | "

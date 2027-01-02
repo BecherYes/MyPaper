@@ -4,14 +4,19 @@ from __future__ import annotations
 
 import csv
 import itertools
+import json
 from pathlib import Path
 import numpy as np
 import pytest
 
 from src.evaluation.export_paper_tables import (
+    ABLATION_DISPLAY,
+    ABLATION_DISPLAY_PLAIN,
+    ABLATION_ORDER,
     MAIN_MODELS_ORDER,
     _rank_best_and_second,
     build_table2,
+    build_table3,
 )
 from src.evaluation.metrics import (
     average_precision_score_np,
@@ -1048,3 +1053,487 @@ def test_umar_style_dempster_independent_views_and_stability() -> None:
                 x_gov.cuda(),
             )
         assert torch.isfinite(out_c["prob"]).all() and torch.isfinite(out_c["u_demp"]).all()
+
+
+# ---------------------------------------------------------------------------
+# DeBoil-EDL v5 Patch Tests: wo_adaptive_gate, Diagnostics, Table 3 & Labels
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not _HAS_TORCH, reason="PyTorch not installed")
+def test_wo_adaptive_gate_static_alpha_and_gradients() -> None:
+    cfg = DeBoilEDLConfig(ablation="wo_adaptive_gate")
+    assert cfg.use_cross_modal_synergy is True
+    assert cfg.use_adaptive_gate is False
+
+    model = DeBoilEDL(cfg)
+    assert model.raw_gate_b0 is None
+    assert model.raw_gate_b1 is None
+    assert model.corrob_in_linear is not None and model.corrob_head is not None
+    # Removing the 2 learnable gate scalars must reduce trainable parameter count by exactly 2
+    assert model.count_parameters() == DeBoilEDL(DeBoilEDLConfig(ablation="full")).count_parameters() - 2
+
+    model.train()
+    batch = _make_dummy_batch(bsz=6, lk_zero_indices=(0, 3))
+    e_mda, mda_mask, e_kam, kam_mask, rho_s, rho_p, x_fin, x_gov, y, y_inq, inq_mask = batch
+    e_mda_dirty = e_mda.clone()
+    e_kam_dirty = e_kam.clone()
+    e_mda_dirty[:, 24:, :] = float("nan")
+    e_kam_dirty[0, :, :] = float("nan")
+
+    out = model(
+        e_mda_dirty,
+        mda_mask,
+        e_kam_dirty,
+        kam_mask,
+        rho_s,
+        rho_p,
+        x_fin,
+        x_gov,
+        return_aux=True,
+    )
+    assert out["alpha_ev"] is not None
+    assert out["logit_ev"] is not None
+    assert out["logit_corrob"] is not None
+    assert torch.allclose(out["alpha_ev"], torch.full_like(out["alpha_ev"], 0.5), atol=1e-7)
+    expected_logit = 0.5 * out["logit_ev"] + 0.5 * out["logit_corrob"]
+    assert torch.allclose(out["logit"], expected_logit, atol=1e-6)
+    # Static 0.5/0.5 mixing operates on detached pathway logits (no gradient leakage across paths)
+    assert not out["logit"].requires_grad
+    assert torch.isfinite(out["prob"]).all()
+
+    crit = DeBoilEDLLoss(pos_weight=1.5, kl_lambda=0.05, aux_gamma=0.2)
+    losses = crit(out, y_true=y, epoch=1, y_inq_aux=y_inq, inq_aux_mask=inq_mask)
+    assert torch.isfinite(losses["total"])
+    losses["total"].backward()
+
+    for p in model.parameters():
+        if p.grad is not None:
+            assert torch.isfinite(p.grad).all()
+    # Both Path A (evidential core) and Path B (corroboration net) must receive non-zero gradients
+    assert any(
+        p.grad is not None and p.grad.abs().sum() > 0
+        for n, p in model.named_parameters()
+        if n.startswith(("fin_encoder", "gov_encoder", "text_adapter", "mis_head"))
+    )
+    assert any(
+        p.grad is not None and p.grad.abs().sum() > 0
+        for n, p in model.named_parameters()
+        if n.startswith("corrob_")
+    )
+
+    # Eval mode must preserve exact alpha_ev == 0.5 and finite predictions (including bsz == 1)
+    model.strip_aux_head()
+    model.eval()
+    with torch.no_grad():
+        out_eval = model(e_mda, mda_mask, e_kam, kam_mask, rho_s, rho_p, x_fin, x_gov)
+        out_b1 = model(
+            e_mda[:1], mda_mask[:1], e_kam[:1], kam_mask[:1], rho_s[:1], rho_p[:1], x_fin[:1], x_gov[:1]
+        )
+    assert torch.allclose(
+        out_eval["alpha_ev"], torch.full_like(out_eval["alpha_ev"], 0.5), atol=1e-7
+    )
+    assert torch.isfinite(out_eval["prob"]).all()
+    assert out_b1["alpha_ev"].shape == (1,) and torch.isclose(out_b1["alpha_ev"][0], torch.tensor(0.5), atol=1e-7)
+
+    if torch.cuda.is_available():
+        m_cuda = DeBoilEDL(DeBoilEDLConfig(ablation="wo_adaptive_gate")).cuda()
+        m_cuda.train()
+        with torch.amp.autocast(device_type="cuda", dtype=torch.float16, enabled=True):
+            out_c = m_cuda(
+                e_mda_dirty.half().cuda(),
+                mda_mask.cuda(),
+                e_kam_dirty.half().cuda(),
+                kam_mask.cuda(),
+                rho_s.cuda(),
+                rho_p.cuda(),
+                x_fin.cuda(),
+                x_gov.cuda(),
+                return_aux=True,
+            )
+            loss_c = crit(
+                out_c,
+                y_true=y.cuda(),
+                epoch=1,
+                y_inq_aux=y_inq.cuda(),
+                inq_aux_mask=inq_mask.cuda(),
+            )["total"]
+        assert torch.allclose(
+            out_c["alpha_ev"], torch.full_like(out_c["alpha_ev"], 0.5), atol=1e-6
+        )
+        assert torch.isfinite(loss_c)
+        loss_c.backward()
+
+
+def test_table3_ablation_export_with_wo_adaptive_gate_and_skipped_preproc(tmp_path: Path) -> None:
+    from src.models.train_e1 import ABLATION_CHOICES as TRAIN_ABLATION_CHOICES
+
+    assert tuple(ABLATION_ORDER) == tuple(TRAIN_ABLATION_CHOICES)
+    if _HAS_TORCH:
+        assert tuple(ABLATION_ORDER) == tuple(ABLATION_CHOICES)
+    assert "wo_adaptive_gate" in TRAIN_ABLATION_CHOICES
+    assert "wo_adaptive_gate" in ABLATION_ORDER
+    assert "wo_adaptive_gate" in ABLATION_DISPLAY
+    assert "wo_adaptive_gate" in ABLATION_DISPLAY_PLAIN
+    assert ABLATION_ORDER.index("wo_adaptive_gate") == ABLATION_ORDER.index("wo_cross_modal_synergy") + 1
+
+    metric_cols = [
+        "pr_auc",
+        "auroc",
+        "recall_at_5pct",
+        "recall_at_10pct",
+        "precision_at_100",
+        "ndcg_at_100",
+        "f1",
+        "ece",
+        "cost_saving_10_1",
+    ]
+    diag_cols = [
+        "alpha_ev_mean",
+        "alpha_ev_std",
+        "alpha_ev_min",
+        "alpha_ev_max",
+        "logit_ev_std",
+        "logit_ev_pr_auc",
+        "logit_corrob_std",
+        "logit_corrob_pr_auc",
+    ]
+    fieldnames = ["model", "ablation", "seed", "split", "elapsed_s"] + metric_cols + diag_cols
+
+    v5_ablations = [
+        "full",
+        "wo_null_sink",
+        "wo_symmetric_yager",
+        "wo_directional_conflict_gate",
+        "wo_cross_modal_synergy",
+        "wo_adaptive_gate",
+        "wo_crid_aux_head",
+        "text_only",
+        "tabular_only",
+        "wo_self_decouple",
+        "wo_peer_decouple",
+    ]
+    v5_dir = tmp_path / "tables_v5"
+    v5_dir.mkdir()
+    for i, ab in enumerate(v5_ablations):
+        pr = 0.2500 - 0.004 * i
+        row = {
+            "model": "DeBoil-EDL",
+            "ablation": ab,
+            "seed": 42,
+            "split": "test",
+            "elapsed_s": 5.0 + 0.1 * i,
+            "pr_auc": pr,
+            "auroc": 0.74 - 0.003 * i,
+            "recall_at_5pct": 0.20 - 0.002 * i,
+            "recall_at_10pct": 0.31 - 0.002 * i,
+            "precision_at_100": 0.50 - 0.005 * i,
+            "ndcg_at_100": 0.54 - 0.005 * i,
+            "f1": 0.30 - 0.003 * i,
+            "ece": 0.008 + 0.0005 * i,
+            "cost_saving_10_1": 24.0 - 0.3 * i,
+            "alpha_ev_mean": "" if ab in ("wo_cross_modal_synergy", "text_only", "tabular_only") else (0.5 if ab == "wo_adaptive_gate" else 0.42),
+            "alpha_ev_std": "" if ab in ("wo_cross_modal_synergy", "text_only", "tabular_only") else (0.0 if ab == "wo_adaptive_gate" else 0.05),
+            "alpha_ev_min": "" if ab in ("wo_cross_modal_synergy", "text_only", "tabular_only") else (0.5 if ab == "wo_adaptive_gate" else 0.31),
+            "alpha_ev_max": "" if ab in ("wo_cross_modal_synergy", "text_only", "tabular_only") else (0.5 if ab == "wo_adaptive_gate" else 0.58),
+            "logit_ev_std": 1.12,
+            "logit_ev_pr_auc": 0.23,
+            "logit_corrob_std": "" if ab in ("wo_cross_modal_synergy", "text_only", "tabular_only") else 1.25,
+            "logit_corrob_pr_auc": "" if ab in ("wo_cross_modal_synergy", "text_only", "tabular_only") else 0.24,
+        }
+        with open(v5_dir / f"e1_{ab}_seed42.csv", "w", encoding="utf-8", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=fieldnames)
+            w.writeheader()
+            w.writerow(row)
+
+    out_rows, md_text, tex_text = build_table3(v5_dir)
+    assert [r["ablation"] for r in out_rows] == v5_ablations
+    assert "wo_eb_shrinkage" not in [r["ablation"] for r in out_rows]
+    assert "wo_mean_centering" not in [r["ablation"] for r in out_rows]
+    gate_row = next(r for r in out_rows if r["ablation"] == "wo_adaptive_gate")
+    assert np.isclose(gate_row["delta_pr_auc"], gate_row["pr_auc"] - out_rows[0]["pr_auc"], atol=1e-12)
+    assert "w/o Adaptive Gate (Static α=0.5)" in md_text
+    assert r"w/o Adaptive Gate (Static $\alpha=0.5$)" in tex_text
+    # No orphan dagger/asterisk footnote when preprocessing ablations are skipped
+    assert r"$^{\dagger}$" not in tex_text
+    assert "wo_eb_shrinkage" not in md_text
+
+    # Legacy compatibility: when preprocessing ablations ARE present, footnote is preserved
+    with open(v5_dir / "e1_wo_eb_shrinkage_seed42.csv", "w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=fieldnames)
+        w.writeheader()
+        w.writerow(
+            {
+                "model": "DeBoil-EDL",
+                "ablation": "wo_eb_shrinkage",
+                "seed": 42,
+                "split": "test",
+                "elapsed_s": 5.0,
+                "pr_auc": 0.2500,
+                "auroc": 0.74,
+                "recall_at_5pct": 0.20,
+                "recall_at_10pct": 0.31,
+                "precision_at_100": 0.50,
+                "ndcg_at_100": 0.54,
+                "f1": 0.30,
+                "ece": 0.008,
+                "cost_saving_10_1": 24.0,
+            }
+        )
+    leg_rows, leg_md, leg_tex = build_table3(v5_dir)
+    assert "wo_eb_shrinkage" in [r["ablation"] for r in leg_rows]
+    assert r"$^{\dagger}$" in leg_tex
+    assert "wo_eb_shrinkage" in leg_md
+    # When both wo_adaptive_gate and wo_eb_shrinkage coexist, both notes are present
+    assert "w/o Adaptive Gate (Static α=0.5)" in leg_md
+    assert r"w/o Adaptive Gate (Static $\alpha=0.5$)" in leg_tex
+
+    # Stale e1_ablation_summary.csv must NOT shadow individual e1_wo_adaptive_gate_seed42.csv
+    stale_dir = tmp_path / "stale_summary"
+    stale_dir.mkdir()
+    sum_cols = ["ablation"] + metric_cols + ["elapsed_s"]
+    with open(stale_dir / "e1_ablation_summary.csv", "w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=sum_cols)
+        w.writeheader()
+        w.writerow(
+            {
+                "ablation": "full",
+                "pr_auc": 0.25001,
+                "auroc": 0.74,
+                "recall_at_5pct": 0.20,
+                "recall_at_10pct": 0.31,
+                "precision_at_100": 0.50,
+                "ndcg_at_100": 0.54,
+                "f1": 0.30,
+                "ece": 0.008,
+                "cost_saving_10_1": 24.0,
+                "elapsed_s": 5.0,
+            }
+        )
+    with open(stale_dir / "e1_wo_adaptive_gate_seed42.csv", "w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=fieldnames)
+        w.writeheader()
+        w.writerow(
+            {
+                "model": "DeBoil-EDL",
+                "ablation": "wo_adaptive_gate",
+                "seed": 42,
+                "split": "test",
+                "elapsed_s": 5.0,
+                "pr_auc": 0.25002,  # ties full at 4-decimal display precision (0.2500)
+                "auroc": 0.73,
+                "recall_at_5pct": 0.19,
+                "recall_at_10pct": 0.30,
+                "precision_at_100": 0.49,
+                "ndcg_at_100": 0.53,
+                "f1": 0.29,
+                "ece": 0.009,
+                "cost_saving_10_1": 23.0,
+            }
+        )
+    stale_rows, stale_md, stale_tex = build_table3(stale_dir)
+    assert [r["ablation"] for r in stale_rows] == ["full", "wo_adaptive_gate"]
+    assert stale_tex.count(r"\textbf{0.2500}") == 2
+
+    # Partial subset without wo_adaptive_gate or preproc ablations must omit both footnotes
+    minimal_dir = tmp_path / "minimal"
+    minimal_dir.mkdir()
+    for ab, pr in (("full", 0.25), ("wo_null_sink", 0.24)):
+        with open(minimal_dir / f"e1_{ab}_seed42.csv", "w", encoding="utf-8", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=fieldnames)
+            w.writeheader()
+            w.writerow(
+                {
+                    "model": "DeBoil-EDL",
+                    "ablation": ab,
+                    "seed": 42,
+                    "split": "test",
+                    "elapsed_s": 5.0,
+                    "pr_auc": pr,
+                    "auroc": 0.74,
+                    "recall_at_5pct": 0.20,
+                    "recall_at_10pct": 0.31,
+                    "precision_at_100": 0.50,
+                    "ndcg_at_100": 0.54,
+                    "f1": 0.30,
+                    "ece": 0.008,
+                    "cost_saving_10_1": 24.0,
+                }
+            )
+    _, min_md, min_tex = build_table3(minimal_dir)
+    assert "w/o Adaptive Gate" not in min_md
+    assert "w/o Adaptive Gate" not in min_tex
+    assert r"$^{\dagger}$" not in min_tex
+
+
+def test_dual_path_diagnostics_summary_and_path_b_disabled() -> None:
+    from src.models.train_e1 import _format_dual_path_diag, compute_dual_path_diagnostics
+
+    y = np.array([1, 1, 0, 0, 0, 0], dtype=np.float64)
+    # Negative logits must preserve exact ranking (no [0, 1] clipping)
+    logit_ev = np.array([-0.5, -1.0, -2.0, -2.5, -3.0, -3.5], dtype=np.float64)
+    logit_corrob = np.array([-3.0, -2.5, -2.0, -1.5, -1.0, -0.5], dtype=np.float64)
+    alpha_ev = np.array([0.30, 0.40, 0.50, 0.55, 0.60, 0.35], dtype=np.float64)
+
+    diag = compute_dual_path_diagnostics(
+        {
+            "y_true": y,
+            "logit_ev": logit_ev,
+            "logit_corrob": logit_corrob,
+            "alpha_ev": alpha_ev,
+        }
+    )
+    assert np.isclose(diag["alpha_ev_mean"], float(np.mean(alpha_ev)))
+    assert np.isclose(diag["alpha_ev_std"], float(np.std(alpha_ev)))
+    assert np.isclose(diag["alpha_ev_min"], 0.30)
+    assert np.isclose(diag["alpha_ev_max"], 0.60)
+    assert np.isclose(diag["logit_ev_std"], float(np.std(logit_ev)))
+    assert np.isclose(diag["logit_ev_pr_auc"], 1.0)
+    assert np.isclose(diag["logit_corrob_std"], float(np.std(logit_corrob)))
+    assert diag["logit_corrob_pr_auc"] < 0.5
+
+    # Extreme / drifted logits (|logit| > 30) must NOT saturate under sigmoid clipping
+    y_ext = np.array([0, 0, 1, 0, 0, 0], dtype=np.float64)
+    logit_ext_pos = np.array([35.0, 40.0, 50.0, -5.0, -10.0, -20.0], dtype=np.float64)
+    logit_ext_neg = np.array([-45.0, -40.0, -32.0, -50.0, -55.0, -60.0], dtype=np.float64)
+    diag_ext = compute_dual_path_diagnostics(
+        {
+            "y_true": y_ext,
+            "logit_ev": logit_ext_neg,
+            "logit_corrob": logit_ext_pos,
+            "alpha_ev": np.full(6, 0.5, dtype=np.float64),
+        }
+    )
+    assert np.isclose(diag_ext["logit_ev_pr_auc"], 1.0)
+    assert np.isclose(diag_ext["logit_corrob_pr_auc"], 1.0)
+    assert np.isclose(diag_ext["alpha_ev_mean"], 0.5)
+    assert np.isclose(diag_ext["alpha_ev_std"], 0.0)
+
+    msg = _format_dual_path_diag("VAL", diag)
+    assert "[DIAG VAL]" in msg
+    assert "alpha_ev: mean=" in msg
+    assert "logit_ev: std=" in msg
+    assert "logit_corrob: std=" in msg
+
+    # Path B disabled (e.g., wo_cross_modal_synergy / text_only / tabular_only)
+    diag_no_b = compute_dual_path_diagnostics({"y_true": y, "logit_ev": logit_ev})
+    assert diag_no_b["alpha_ev_mean"] is None
+    assert diag_no_b["logit_corrob_std"] is None
+    assert diag_no_b["logit_corrob_pr_auc"] is None
+    assert np.isclose(diag_no_b["logit_ev_pr_auc"], 1.0)
+    msg_no_b = _format_dual_path_diag("TEST", diag_no_b)
+    assert "Path B disabled" in msg_no_b
+
+
+def test_group_shapley_v5_dual_path_text_label(tmp_path: Path) -> None:
+    from src.evaluation.plot_figures import GROUP_SHAPLEY_TEXT_LABEL, plot_figure3
+
+    assert "Idiosyncratic Risk" not in GROUP_SHAPLEY_TEXT_LABEL
+    assert "Omission" not in GROUP_SHAPLEY_TEXT_LABEL
+    assert "Null-Sink" in GROUP_SHAPLEY_TEXT_LABEL
+    assert "Corrob" in GROUP_SHAPLEY_TEXT_LABEL
+
+    # Verify Figure 3 renders cleanly with the updated v5 Group Shapley label
+    rng = np.random.RandomState(42)
+    n = 200
+    y = (rng.rand(n) < 0.09).astype(np.float64)
+    u = rng.uniform(0.05, 0.5, size=n)
+    c = rng.uniform(0.0, 0.4, size=(n, 3))
+    rho_p = rng.uniform(0.0, 0.6, size=n)
+    group_shap = {
+        "As-First-Reported\nFinancial Ratios (28-d)": 0.08,
+        "Audit Governance &\nLagged Inquiries (10-d)": 0.06,
+        GROUP_SHAPLEY_TEXT_LABEL: 0.025,
+        "KAM Boilerplate\nRates (ρ_self, ρ_peer)": 0.008,
+    }
+    plot_figure3(y, u, c, rho_p, group_shap, out_dir=tmp_path)
+    assert (tmp_path / "fig3_triage_and_attribution.pdf").stat().st_size > 1000
+    assert (tmp_path / "fig3_triage_and_attribution.png").stat().st_size > 1000
+
+
+def test_colab_notebook_v5_ablation_list_and_json_validity(tmp_path: Path) -> None:
+    import pandas as pd
+    from src.evaluation.metrics import export_results_table
+
+    nb_path = Path("notebooks/colab/02_e1_deboil_edl_train.ipynb")
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    cell10_candidates = [
+        "".join(c.get("source", []))
+        for c in nb.get("cells", [])
+        if "ABLATIONS_V5" in "".join(c.get("source", []))
+    ]
+    assert len(cell10_candidates) == 1
+    src = cell10_candidates[0]
+    ns: dict = {}
+    start = src.index("ABLATIONS_V5 = [")
+    end = src.index("]", start) + 1
+    exec(src[start:end], {}, ns)
+    ab_v5 = ns["ABLATIONS_V5"]
+    assert "wo_adaptive_gate" in ab_v5
+    assert "wo_eb_shrinkage" not in ab_v5
+    assert "wo_mean_centering" not in ab_v5
+    assert len(ab_v5) == 10
+
+    # Execute Cell 10 post-run summary block against realistic CSVs to confirm Val+Test diagnostics & ablation summary
+    post_code = src[src.index("# 3) 汇总展示"):]
+    base_metrics = {
+        "pr_auc": 0.24,
+        "auroc": 0.74,
+        "recall_at_5pct": 0.20,
+        "recall_at_10pct": 0.31,
+        "precision_at_100": 0.50,
+        "ndcg_at_100": 0.54,
+        "f1": 0.30,
+        "ece": 0.008,
+        "cost_saving_10_1": 24.0,
+    }
+    diag_full = {
+        "alpha_ev_mean": 0.43,
+        "alpha_ev_std": 0.05,
+        "alpha_ev_min": 0.31,
+        "alpha_ev_max": 0.58,
+        "logit_ev_std": 1.10,
+        "logit_ev_pr_auc": 0.22,
+        "logit_corrob_std": 1.25,
+        "logit_corrob_pr_auc": 0.23,
+    }
+    for s in (42, 43):
+        export_results_table(
+            [
+                {"model": "DeBoil-EDL", "ablation": "full", "seed": s, "split": "val", **base_metrics, **diag_full},
+                {"model": "DeBoil-EDL", "ablation": "full", "seed": s, "split": "test", **base_metrics, **diag_full},
+            ],
+            tmp_path / f"e1_full_seed{s}.csv",
+        )
+    export_results_table(
+        [
+            {
+                "model": "DeBoil-EDL",
+                "ablation": "wo_adaptive_gate",
+                "seed": 42,
+                "split": "test",
+                **base_metrics,
+                **{**diag_full, "alpha_ev_mean": 0.5, "alpha_ev_std": 0.0, "alpha_ev_min": 0.5, "alpha_ev_max": 0.5},
+            }
+        ],
+        tmp_path / "e1_wo_adaptive_gate_seed42.csv",
+    )
+    displayed = []
+    exec(
+        post_code,
+        {
+            "Path": Path,
+            "pd": pd,
+            "np": np,
+            "OUT_DIR_V5": str(tmp_path),
+            "SEEDS": [42, 43],
+            "ABLATIONS_V5": ab_v5,
+            "display": displayed.append,
+        },
+    )
+    assert len(displayed) == 3
+    diag_df = displayed[1]
+    assert set(diag_df["split"]) == {"val", "test"}
+    assert "alpha_ev_mean" in diag_df.columns
+    ab_df = displayed[2]
+    assert set(ab_df["ablation"]) == {"full", "wo_adaptive_gate"}

@@ -42,6 +42,7 @@ ABLATION_CHOICES: Tuple[str, ...] = (
     "wo_symmetric_yager",
     "wo_directional_conflict_gate",
     "wo_cross_modal_synergy",
+    "wo_adaptive_gate",
     "wo_crid_aux_head",
     "text_only",
     "tabular_only",
@@ -54,7 +55,7 @@ ABLATION_CHOICES: Tuple[str, ...] = (
 
 @dataclass
 class DeBoilEDLConfig:
-    """Configuration for DeBoil-EDL v4 architecture and ablation switches."""
+    """Configuration for DeBoil-EDL v5 architecture and ablation switches."""
 
     emb_dim: int = 1024
     hidden_dim: int = 256
@@ -73,6 +74,7 @@ class DeBoilEDLConfig:
     use_symmetric_yager: bool = True
     use_directional_conflict_gate: bool = True
     use_cross_modal_synergy: bool = True
+    use_adaptive_gate: bool = True
     use_crid_aux_head: bool = True
     use_text_view: bool = True
     use_fin_view: bool = True
@@ -96,6 +98,9 @@ class DeBoilEDLConfig:
             self.use_directional_conflict_gate = False
         elif self.ablation == "wo_cross_modal_synergy":
             self.use_cross_modal_synergy = False
+            self.use_adaptive_gate = False
+        elif self.ablation == "wo_adaptive_gate":
+            self.use_adaptive_gate = False
         elif self.ablation == "wo_crid_aux_head":
             self.use_crid_aux_head = False
         elif self.ablation == "text_only":
@@ -103,11 +108,13 @@ class DeBoilEDLConfig:
             self.use_gov_view = False
             self.use_directional_conflict_gate = False
             self.use_cross_modal_synergy = False
+            self.use_adaptive_gate = False
         elif self.ablation == "tabular_only":
             self.use_text_view = False
             self.use_crid_aux_head = False
             self.use_directional_conflict_gate = False
             self.use_cross_modal_synergy = False
+            self.use_adaptive_gate = False
         elif self.ablation == "wo_self_decouple":
             self.use_rho_self = False
         elif self.ablation == "wo_peer_decouple":
@@ -693,10 +700,14 @@ class DeBoilEDL(nn.Module):
                 nn.Dropout(0.24),
                 nn.Linear(c.hidden_dim // 2, 1),
             )
-            # Bounded uncertainty-adaptive convex gate: alpha_ev in [0.25, 0.65]
-            # Higher epistemic conflict u_fused shifts more weight to the Yager Evidential Core.
-            self.raw_gate_b0 = nn.Parameter(torch.tensor(-0.45, dtype=torch.float32))
-            self.raw_gate_b1 = nn.Parameter(torch.tensor(0.50, dtype=torch.float32))
+            if c.use_adaptive_gate:
+                # Bounded uncertainty-adaptive convex gate: alpha_ev in [0.25, 0.65]
+                # Higher epistemic conflict u_fused shifts more weight to the Yager Evidential Core.
+                self.raw_gate_b0 = nn.Parameter(torch.tensor(-0.45, dtype=torch.float32))
+                self.raw_gate_b1 = nn.Parameter(torch.tensor(0.50, dtype=torch.float32))
+            else:
+                self.register_parameter("raw_gate_b0", None)
+                self.register_parameter("raw_gate_b1", None)
         else:
             self.corrob_in_linear = None
             self.corrob_in_norm = None
@@ -905,8 +916,6 @@ class DeBoilEDL(nn.Module):
             and self.corrob_in_drop is not None
             and self.corrob_blocks is not None
             and self.corrob_head is not None
-            and self.raw_gate_b0 is not None
-            and self.raw_gate_b1 is not None
             and a_null_mean is not None
             and geom_stats is not None
             and rho_s_eff is not None
@@ -936,10 +945,18 @@ class DeBoilEDL(nn.Module):
             logit_corrob = self.corrob_head(h_c).squeeze(-1).float()
 
             # Uncertainty-Adaptive Convex Mixing Gate (detached pathways prevent co-adaptation)
+            # In `wo_adaptive_gate`, fix `alpha_ev = 0.5` for a static 0.5/0.5 convex fusion control.
             with _disable_autocast(u_fused.device):
-                b1_pos = F.softplus(self.raw_gate_b1.float())
-                gate_raw = self.raw_gate_b0.float() + b1_pos * (u_fused.detach() - 0.15)
-                alpha_ev = 0.25 + 0.40 * torch.sigmoid(gate_raw)  # strictly in [0.25, 0.65]
+                if (
+                    c.use_adaptive_gate
+                    and self.raw_gate_b0 is not None
+                    and self.raw_gate_b1 is not None
+                ):
+                    b1_pos = F.softplus(self.raw_gate_b1.float())
+                    gate_raw = self.raw_gate_b0.float() + b1_pos * (u_fused.detach() - 0.15)
+                    alpha_ev = 0.25 + 0.40 * torch.sigmoid(gate_raw)  # strictly in [0.25, 0.65]
+                else:
+                    alpha_ev = torch.full_like(logit_ev, 0.5, dtype=torch.float32)
                 final_logit = alpha_ev * logit_ev.detach() + (1.0 - alpha_ev) * logit_corrob.detach()
         else:
             final_logit = logit_ev

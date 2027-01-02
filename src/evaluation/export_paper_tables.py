@@ -56,6 +56,7 @@ ABLATION_ORDER = [
     "wo_symmetric_yager",
     "wo_directional_conflict_gate",
     "wo_cross_modal_synergy",
+    "wo_adaptive_gate",
     "wo_crid_aux_head",
     "text_only",
     "tabular_only",
@@ -71,6 +72,7 @@ ABLATION_DISPLAY = {
     "wo_symmetric_yager": r"\quad w/o Symmetric Yager (Dempster)",
     "wo_directional_conflict_gate": r"\quad w/o Directional Conflict Gate",
     "wo_cross_modal_synergy": r"\quad w/o Cross-Modal Corroboration",
+    "wo_adaptive_gate": r"\quad w/o Adaptive Gate (Static $\alpha=0.5$)",
     "wo_crid_aux_head": r"\quad w/o CRID Aux Head",
     "text_only": r"\quad Text-Only View",
     "tabular_only": r"\quad Tabular-Only Views",
@@ -86,6 +88,7 @@ ABLATION_DISPLAY_PLAIN = {
     "wo_symmetric_yager": "w/o Symmetric Yager (Dempster)",
     "wo_directional_conflict_gate": "w/o Directional Conflict Gate",
     "wo_cross_modal_synergy": "w/o Cross-Modal Corroboration",
+    "wo_adaptive_gate": "w/o Adaptive Gate (Static α=0.5)",
     "wo_crid_aux_head": "w/o CRID Aux Head",
     "text_only": "Text-Only View",
     "tabular_only": "Tabular-Only Views",
@@ -373,12 +376,35 @@ def build_table2(
 
 
 def build_table3(tables_dir: Path) -> Tuple[List[Dict[str, Any]], str, str]:
-    """Build Table 3 (10-Group Component Ablation Study, seed=42, Test split)."""
+    """Build Table 3 (Component Ablation Study, seed=42, Test split)."""
     ab_path = tables_dir / "e1_ablation_summary.csv"
-    raw_rows: List[Dict[str, Any]] = []
-    if ab_path.exists():
+    by_ab: Dict[str, Dict[str, Any]] = {}
+
+    # 1) Load individual per-ablation CSVs first (authoritative, consistent with build_table2)
+    for ab in ABLATION_ORDER:
+        p = tables_dir / f"e1_{ab}_seed42.csv"
+        if not p.exists():
+            continue
+        for r in _read_csv_rows(p):
+            if r.get("model") == "DeBoil-EDL" and r.get("split") == "test":
+                parsed: Dict[str, Any] = {"ablation": ab}
+                for k, v in r.items():
+                    if k == "ablation":
+                        continue
+                    try:
+                        parsed[k] = float(v)
+                    except (TypeError, ValueError):
+                        parsed[k] = v
+                by_ab[ab] = parsed
+
+    # 2) Fall back to e1_ablation_summary.csv when full per-ablation CSVs are absent
+    #    (never overwriting any individual CSV already loaded above)
+    if "full" not in by_ab and ab_path.exists():
         for r in _read_csv_rows(ab_path):
-            parsed: Dict[str, Any] = {"ablation": r["ablation"]}
+            ab = r["ablation"]
+            if ab in by_ab:
+                continue
+            parsed = {"ablation": ab}
             for k, v in r.items():
                 if k == "ablation":
                     continue
@@ -386,24 +412,9 @@ def build_table3(tables_dir: Path) -> Tuple[List[Dict[str, Any]], str, str]:
                     parsed[k] = float(v)
                 except (TypeError, ValueError):
                     parsed[k] = v
-            raw_rows.append(parsed)
-    else:
-        for ab in ABLATION_ORDER:
-            p = tables_dir / f"e1_{ab}_seed42.csv"
-            if not p.exists():
-                continue
-            for r in _read_csv_rows(p):
-                if r.get("model") == "DeBoil-EDL" and r.get("split") == "test":
-                    parsed = {"ablation": ab}
-                    for k, v in r.items():
-                        if k == "ablation":
-                            continue
-                        try:
-                            parsed[k] = float(v)
-                        except (TypeError, ValueError):
-                            parsed[k] = v
-                    raw_rows.append(parsed)
+            by_ab[ab] = parsed
 
+    raw_rows = list(by_ab.values())
     if not raw_rows:
         raise FileNotFoundError(f"No ablation summary or per-ablation CSVs found in {tables_dir}")
 
@@ -429,9 +440,9 @@ def build_table3(tables_dir: Path) -> Tuple[List[Dict[str, Any]], str, str]:
         out_rows.append(row)
 
     ranks: Dict[str, Tuple[float, float]] = {}
-    for key, _, _, hib, _, _ in TABLE3_METRICS:
+    for key, _, _, hib, dec, _ in TABLE3_METRICS:
         vals = [float(r[key]) for r in out_rows]
-        ranks[key] = _rank_best_and_second(vals, hib)
+        ranks[key] = _rank_best_and_second(vals, hib, decimals=dec)
 
     # Markdown
     md_headers = ["Variant"] + [h_md for _, _, h_md, _, _, _ in TABLE3_METRICS] + ["Δ PR-AUC"]
@@ -448,18 +459,33 @@ def build_table3(tables_dir: Path) -> Tuple[List[Dict[str, Any]], str, str]:
             v = float(r[key])
             best, _ = ranks[key]
             txt = f"{v:.{dec}f}"
-            if round(v, 8) == best:
+            if _display_round(v, dec) == best:
                 txt = f"**{txt}**"
             cells.append(txt)
         delta = float(r["delta_pr_auc"])
         cells.append("—" if r["ablation"] == "full" else f"{delta:+.4f}")
         md_lines.append("| " + " | ".join(cells) + " |")
-    md_lines.append("")
-    md_lines.append(
-        "_Notes: `*` denotes offline preprocessing ablations (`wo_eb_shrinkage`, `wo_mean_centering`) "
-        "evaluated on the shared pre-decoupled bundle; dedicated unshrunk/uncentered embedding bundles "
-        "are required to isolate preprocessing-stage deltas._"
+    has_preproc_ab = any(
+        r["ablation"] in ("wo_eb_shrinkage", "wo_mean_centering") for r in out_rows
     )
+    has_adaptive_gate = any(r["ablation"] == "wo_adaptive_gate" for r in out_rows)
+    md_note_parts = [
+        "All ablation variants are trained on 2018–2021, calibrated on 2022 Val, and evaluated "
+        "out-of-time on 2023–2024 Test (Seed 42)."
+    ]
+    if has_adaptive_gate:
+        md_note_parts.append(
+            "`w/o Adaptive Gate (Static α=0.5)` replaces the learnable epistemic mixing gate "
+            "with fixed 0.5/0.5 convex fusion of Path A and Path B logits."
+        )
+    if has_preproc_ab:
+        md_note_parts.append(
+            "`*` denotes offline preprocessing ablations (`wo_eb_shrinkage`, `wo_mean_centering`) "
+            "evaluated on the shared pre-decoupled bundle; dedicated unshrunk/uncentered embedding "
+            "bundles are required to isolate preprocessing-stage deltas."
+        )
+    md_lines.append("")
+    md_lines.append("_Notes: " + " ".join(md_note_parts) + "_")
     md_text = "\n".join(md_lines) + "\n"
 
     # LaTeX
@@ -484,9 +510,9 @@ def build_table3(tables_dir: Path) -> Tuple[List[Dict[str, Any]], str, str]:
             v = float(r[key])
             best, second = ranks[key]
             s = f"{v:.{dec}f}"
-            if round(v, 8) == best:
+            if _display_round(v, dec) == best:
                 cells.append(rf"\textbf{{{s}}}")
-            elif round(v, 8) == second:
+            elif _display_round(v, dec) == second:
                 cells.append(rf"\underline{{{s}}}")
             else:
                 cells.append(s)
@@ -495,6 +521,18 @@ def build_table3(tables_dir: Path) -> Tuple[List[Dict[str, Any]], str, str]:
         tex_lines.append(" & ".join(cells) + r" \\")
         if ab == "full":
             tex_lines.append(r"\midrule")
+    tex_note_parts = [
+        r"\footnotesize\textit{Notes:} All ablation variants are trained on 2018--2021, calibrated on 2022 Val, and evaluated out-of-time on 2023--2024 Test (Seed 42)."
+    ]
+    if has_adaptive_gate:
+        tex_note_parts.append(
+            r"\texttt{w/o Adaptive Gate (Static $\alpha=0.5$)} replaces the learnable epistemic mixing gate with fixed 0.5/0.5 convex fusion of Path~A and Path~B logits."
+        )
+    if has_preproc_ab:
+        tex_note_parts.append(
+            r"$^{\dagger}$Offline preprocessing ablations evaluated on the shared precomputed embedding bundle; see Appendix for dedicated uncentered/unshrunk bundle diagnostics."
+        )
+    tex_note = " ".join(tex_note_parts)
     tex_lines.extend(
         [
             r"\bottomrule",
@@ -502,7 +540,7 @@ def build_table3(tables_dir: Path) -> Tuple[List[Dict[str, Any]], str, str]:
             r"}",
             r"\begin{minipage}{\textwidth}",
             r"\vspace{4pt}",
-            r"\footnotesize\textit{Notes:} $^{\dagger}$Offline preprocessing ablations evaluated on the shared precomputed embedding bundle; see Appendix for dedicated uncentered/unshrunk bundle diagnostics.",
+            tex_note,
             r"\end{minipage}",
             r"\end{table*}",
         ]

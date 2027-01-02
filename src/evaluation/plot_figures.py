@@ -321,6 +321,9 @@ def plot_figure2(
 # Figure 3: Triage Quadrants + Exact 4-Cluster Group Shapley Attribution
 # ---------------------------------------------------------------------------
 
+GROUP_SHAPLEY_TEXT_LABEL = "MD&A–KAM Narrative\n(Null-Sink & Corrob.)"
+
+
 @_no_grad_if_torch
 def compute_exact_group_shapley(
     bundle: Dict[str, Any],
@@ -330,14 +333,15 @@ def compute_exact_group_shapley(
     use_amp: bool = True,
     max_samples: int = 1024,
 ) -> Dict[str, float]:
-    """Exact 4-player Group Shapley attribution (2^4 = 16 coalitions) on DeBoil-EDL v3.
+    """Exact 4-player Group Shapley attribution (2^4 = 16 coalitions) on DeBoil-EDL v5.
 
     Evidence clusters (aligned with Section 1.6 & Lin & Gao, 2022):
-      G0: Idiosyncratic Risk Omission (`e_mda`, `e_kam_spec` Null-Sink attention)
+      G0: MD&A–KAM Narrative Embeddings (`e_mda`, `e_kam_spec`; drives both Path A
+          Null-Sink attention and Path B Cross-Modal Corroboration)
       G1: KAM Boilerplate Rates (`rho_self_mean`, `rho_peer_mean`)
       G2: As-First-Reported Financial Ratios (`x_fin`, 28-d)
       G3: Audit Governance & Lagged Inquiries (`x_gov`, 10-d)
-    Measures each cluster's exact Shapley contribution to mean |logit - E[logit]| (and PR-AUC).
+    Measures each cluster's exact Shapley marginal contribution to Test PR-AUC.
     """
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     cfg = DeBoilEDLConfig(**ckpt["config"])
@@ -422,7 +426,7 @@ def compute_exact_group_shapley(
     labels = [
         "As-First-Reported\nFinancial Ratios (28-d)",
         "Audit Governance &\nLagged Inquiries (10-d)",
-        "Idiosyncratic Risk\nOmission (Null-Sink)",
+        GROUP_SHAPLEY_TEXT_LABEL,
         "KAM Boilerplate\nRates (ρ_self, ρ_peer)",
     ]
     # Re-map indices: 2->fin, 3->gov, 0->text_omission, 1->boilerplate
