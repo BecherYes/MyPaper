@@ -33,6 +33,17 @@ description: Core academic, methodological, and engineering rules for all Antigr
 - **严守双轨学术边界（杜绝一稿多投 / 自我剽窃）**：若基于同一套清洗后的数据底座同时推进英文论文与中文论文，两篇论文必须在**核心研究问题、模型/识别策略、因变量与贡献焦点**上严格区分（例如：英文篇聚焦跨模态深度学习预测架构创新，中文篇聚焦中国特有制度背景下的经济后果与作用机制检验）。
 - **数据来源合法可引用 & 结果真实可复现**：所有数据源须具备正规学术出处（CSMAR / CNRDS / Wind / 巨潮资讯网 / 沪深交易所 / SEC EDGAR 等）；所有实验表与回归表必须由 `src/` 脚本真实运行自动导出至 `results/tables/`，严禁虚构数值。
 
-## 4. 跨 Worktree 文件边界与防冲突规范
-- **大体积数据只读共享**：所有 Worktree 通过根目录下的软链接 `data -> _shared_data` 访问同一份数据。**`data/raw/` 为严格只读目录**；严禁将大体积数据或权重提交至 Git。
-- **模块化论文管理**：英文 Elsevier LaTeX 源码按章节拆分在 `paper/sections/`（如另开中文论文分支或目录，可置于 `paper_cn/`），表格通过 `results/tables/` 自动引入，避免合并冲突。
+## 4. 跨 Worktree 文件边界与防冲突规范（“1 主控 + 5 专席”）
+- **大体积数据只读共享**：所有 Worktree 通过根目录下的软链接 `data -> _shared_data` 访问同一份数据。**`data/raw/` 为严格只读目录**；严禁将大体积数据、原始压缩包或模型权重提交至 Git。
+- **严格按专席边界编辑，严禁跨 Worktree 修改代码/稿件**：
+  - `main`（仓库根目录）：总指挥主控台，负责 `AGENTS.md`、`docs/COMMAND_CENTER.md`、分支集成合并与全仓 GitHub 备份；
+  - `.worktrees/wt-data`（`feat/data-pipeline`）：仅限 `src/data_pipeline/`、`notebooks/colab/01_*`、`tests/test_data_pipeline.py`；
+  - `.worktrees/wt-lit`（`feat/lit-review`）：仅限 `paper/references.bib`、`docs/research/` 与英文综述前期稿件；
+  - `.worktrees/wt-model`（`exp/model-core`）：仅限英文建模与评测（`src/models/`、`src/evaluation/`、`src/explainability/`、`notebooks/colab/02–03*`、`tests/test_models.py`）；**严禁在 `wt-paper` 或 `wt-cn-paper` 中开发/修改 `src/models/` 代码**；
+  - `.worktrees/wt-paper`（`docs/manuscript`）：**仅限英文论文**（`paper/`、`results/tables/`、`results/figures/`）；
+  - `.worktrees/wt-cn-paper`（`feat/cn-core-paper`）：**仅限中文论文**（`src/empirical_cn/`、`paper_cn/`、`results/tables_cn/`、`results/figures_cn/`），旧版废止表图必须清理出目录（历史版本由 Git 永久保留），避免污染实证复核附件。
+- **模块化论文管理**：英文 Elsevier LaTeX 源码按章节拆分在 `paper/sections/`，中文论文源码按章节拆分在 `paper_cn/sections/`，图表通过对应 `results/` 目录自动引入，避免合并冲突。
+
+## 5. 总指挥统筹与跨会话交接规范
+- 项目唯一进度与决策真相源位于 `main` 分支的 `docs/COMMAND_CENTER.md`。
+- 各专席会话完成阶段性里程碑后，必须在自身所属分支完成清晰原子提交（`git commit`），严禁将大段未提交产出滞留在脏工作区；如涉及跨轨道排雷发现（例如底层数据缺失或口径修订），须写入只读备忘录（如 `docs/track_e1_linkage_memo.md`）供总指挥统筹调度，不得越界直接修改另一轨道稿件。
