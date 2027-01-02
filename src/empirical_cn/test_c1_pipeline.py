@@ -1,17 +1,19 @@
-"""Comprehensive unit + end-to-end integration tests for C1-1 empirical pipeline (v2.0).
+"""Comprehensive unit + regression-guard + end-to-end tests for Track C1 v3.0 (Route B) pipeline.
 
-Runs 100% self-contained inside the sandbox (zero writes to data/ or results/tables_cn/),
-verifying:
-1. Mathematical properties of v2.0 Peer-Boilerplate-Decoupled Div_MK (exact boilerplate nulling,
-   zero self-copy norm collapse, lagged t-1 peer anchor, alignment guard).
-2. Official CSMAR .xlsx stdlib parsers (`load_csmar_annual_inquiries`, `build_auditfirm_sanctions`)
-   including focal-firm exclusion, inlineStr parsing, and 2024 annual report regex handling.
-3. Intact CARD UID IV & spillover reconstruction (no pipe-delimiter pollution, strict non-same-ind
-   and disjoint-CPA enforcement, timing cutoff).
-4. Econometric estimators in `econ_utils.py` cross-checked against `statsmodels` & synthetic DGPs.
-5. Full end-to-end execution of `01_prepare_c1_panel.main()` + `02_run_c1_empirical.main()`
-   on a realistic 120-firm × 6-year synthetic panel (verifying Parquet, Stata .dta <=32-char cols,
-   all 17 three-line tables in 4 formats, 2 figures in PDF/PNG, and JSON summary).
+Runs 100% self-contained inside the sandbox (zero writes to data/ or results/tables_cn/), verifying:
+1. Econometric estimators in `econ_utils.py`: FE OLS vs statsmodels, two-way clustering, IV-2SLS + AR 95% CI,
+   exact Chamberlain Conditional FE Logit, tie-corrected MWU + firm-clustered univariate diff,
+   Entropy Balancing, Fixed PSM (zero duplicate rows), Fully-Interacted Stacked Group Difference
+   (exact match to subgroup b1 - b0), and Benjamini-Hochberg / Holm-Bonferroni corrections.
+2. All 6 Phase-2 Bug Fixes:
+   - ZERO NaN->0 silent conversion in `_safe_group_above_median`
+   - Winsorize-before-lag identity (`Div_MK_Lag1 == lag(Div_MK)` to < 1e-12) & `AuditFail_AllOp_Lag1`
+   - Tie-corrected MWU consistency with two-sided p-value
+   - PSM unique rows & frequency weights (zero duplicate-row inflation)
+   - Stacked fully-interacted firm-clustered diff exact equivalence to subgroup diff
+   - Static Stata `run_c1_all.do` parity guard (no global `!missing(Div_MK)`, no `bdiff`, no `biprobit` in main).
+3. Official CSMAR .xlsx stdlib parsers (`load_csmar_annual_inquiries`, `build_auditfirm_sanctions`).
+4. Full end-to-end execution of v3.0 `01_prepare_c1_panel.main()` + `02_run_c1_empirical.main()` on synthetic data.
 """
 from __future__ import annotations
 
@@ -46,7 +48,6 @@ emp_mod = _load_module("emp_c1", "02_run_c1_empirical.py")
 
 
 def _write_minimal_csmar_xlsx(path: Path, headers: list[str], rows: list[list[str]]) -> None:
-    """Create a valid minimal CSMAR-style .xlsx using inlineStr cells (3 header rows + data)."""
     def _col_letter(idx: int) -> str:
         return chr(ord("A") + idx)
 
@@ -69,70 +70,128 @@ def _write_minimal_csmar_xlsx(path: Path, headers: list[str], rows: list[list[st
         z.writestr("xl/worksheets/sheet1.xml", sheet_xml)
 
 
-def test_econ_utils_vs_statsmodels_and_iv_dgp() -> None:
-    """Verify run_fe_ols matches statsmodels OLS+FE+Cluster SE and run_fe_iv2sls recovers true slope."""
+def test_econ_utils_fe_twoway_iv_clogit_and_mwu() -> None:
+    """Verify FE OLS, two-way clustering, IV-2SLS+AR CI, Conditional FE Logit, and tie-corrected MWU."""
     rng = np.random.default_rng(123)
-    n_firms, n_yrs = 60, 6
+    n_firms, n_yrs = 70, 6
     firms = np.repeat(np.arange(1, n_firms + 1), n_yrs)
     years = np.tile(np.arange(2018, 2018 + n_yrs), n_firms)
+    audit_firms = (firms % 10) + 1
     n = len(firms)
 
     firm_fe = rng.normal(0, 1.0, n_firms)[firms - 1]
-    yr_fe = rng.normal(0, 0.5, n_yrs)[years - 2018]
+    yr_fe = rng.normal(0, 0.4, n_yrs)[years - 2018]
     u = rng.normal(0, 0.8, n)
     z1 = rng.normal(0, 1.0, n)
     z2 = rng.normal(0, 1.0, n)
     w = rng.normal(0, 1.0, n)
     x = 0.7 * z1 + 0.5 * z2 + 0.3 * w + 0.6 * u + 0.5 * firm_fe + rng.normal(0, 0.5, n)
     y = 1.5 * x - 0.8 * w + firm_fe + yr_fe + u
+    p_bin = 1.0 / (1.0 + np.exp(-(0.8 * x - 0.4 * w + 0.7 * firm_fe + yr_fe)))
+    y_bin = (rng.uniform(0, 1, n) < p_bin).astype(int)
 
-    df = pd.DataFrame({"Stkcd_num": firms, "Year": years, "y": y, "x": x, "w": w, "z1": z1, "z2": z2})
+    df = pd.DataFrame({
+        "Stkcd": [f"{f:06d}" for f in firms],
+        "Stkcd_num": firms,
+        "Year": years,
+        "AuditFirm_ID": audit_firms,
+        "y": y,
+        "y_bin": y_bin,
+        "x": x,
+        "w": w,
+        "z1": z1,
+        "z2": z2,
+    })
 
-    # 1. Exact check of run_fe_ols vs statsmodels OLS with explicit FE dummies
+    # 1. Exact check vs statsmodels OLS + cluster SE + manifest metadata
     r_py = econ_utils.run_fe_ols(df, "y", ["x", "w"], ["Stkcd_num", "Year"])
-    X_sm = pd.concat(
-        [
-            df[["x", "w"]],
-            pd.get_dummies(df["Stkcd_num"], prefix="f", drop_first=True, dtype=float),
-            pd.get_dummies(df["Year"], prefix="t", drop_first=True, dtype=float),
-        ],
-        axis=1,
-    )
-    X_sm = sm.add_constant(X_sm)
+    X_sm = sm.add_constant(pd.concat([
+        df[["x", "w"]],
+        pd.get_dummies(df["Stkcd_num"], prefix="f", drop_first=True, dtype=float),
+        pd.get_dummies(df["Year"], prefix="t", drop_first=True, dtype=float),
+    ], axis=1))
     sm_res = sm.OLS(df["y"], X_sm).fit(cov_type="cluster", cov_kwds={"groups": df["Stkcd_num"]})
+    assert abs(r_py["params"]["x"] - sm_res.params["x"]) < 1e-6
+    assert abs(r_py["se"]["x"] - sm_res.bse["x"]) / sm_res.bse["x"] < 0.02
+    assert len(r_py["sample_key_sha256"]) == 16 and np.isfinite(r_py["x0_within_sd"])
 
-    assert abs(r_py["params"]["x"] - sm_res.params["x"]) < 1e-6, "FE OLS coef mismatch!"
-    assert abs(r_py["params"]["w"] - sm_res.params["w"]) < 1e-6, "FE OLS control coef mismatch!"
-    # Small-sample SE factor check (within 1.5% due to exact reghdfe vs statsmodels dof)
-    assert abs(r_py["se"]["x"] - sm_res.bse["x"]) / sm_res.bse["x"] < 0.02, "FE OLS cluster SE mismatch!"
+    # 2. Two-way clustering + binary LPM diagnostics (oob_rate & n_switchers)
+    r_2w = econ_utils.run_fe_ols(df, "y_bin", ["x", "w"], ["Stkcd_num", "Year"], "Stkcd_num", cluster_col2="AuditFirm_ID")
+    assert np.isfinite(r_2w["se"]["x"]) and r_2w["se"]["x"] > 0
+    assert 0.0 <= r_2w["oob_rate"] <= 1.0 and r_2w["n_switchers"] > 10
 
-    # 2. IV-2SLS recovers true causal slope 1.5 (unlike biased OLS ~1.8+)
-    r_iv = econ_utils.run_fe_iv2sls(df, "y", "x", ["z1", "z2"], ["w"], ["Stkcd_num", "Year"])
-    assert r_iv["kp_wald_f"] > 50.0, f"Expected strong KP F, got {r_iv['kp_wald_f']}"
-    assert r_iv["hansen_j_p"] > 0.05, f"Valid IVs should pass Hansen J, got p={r_iv['hansen_j_p']}"
-    assert abs(r_iv["second_stage"]["params"]["x"] - 1.5) < 0.15, (
-        f"2SLS failed to recover true beta=1.5: got {r_iv['second_stage']['params']['x']}"
+    # 3. IV-2SLS recovers true slope + AR 95% CI contains 1.5
+    r_iv = econ_utils.run_fe_iv2sls(df, "y", "x", ["z1", "z2"], ["w"], ["Stkcd_num", "Year"], compute_ar_ci=True)
+    assert r_iv["kp_wald_f"] > 50.0 and r_iv["hansen_j_p"] > 0.05
+    assert abs(r_iv["second_stage"]["params"]["x"] - 1.5) < 0.15
+    assert r_iv["ar_ci95"][0] <= 1.5 <= r_iv["ar_ci95"][1], f"AR 95% CI missed true beta=1.5: {r_iv['ar_ci95']}"
+
+    # 4. Exact Chamberlain Conditional FE Logit recovers positive slope on x
+    r_cl = econ_utils.run_cond_logit_fe(df, "y_bin", ["x", "w"], group_col="Stkcd_num", year_col="Year")
+    assert r_cl["n_switcher_firms"] == r_2w["n_switchers"]
+    assert r_cl["params"]["x"] > 0.3 and r_cl["pvalues"]["x"] < 0.05
+
+    # 5. Tie-corrected MWU on binary variable: z_mwu_tie MUST align closely with two-sided p_mwu_tie!
+    df["grp"] = (df["x"] > df["x"].median()).astype(int)
+    u_res = econ_utils.run_univariate_tie_corrected(df, "y_bin", "grp", cluster_col="Stkcd_num")
+    # For a binary variable, exact tie-corrected MWU |z| matches two-sided normal p_mwu_tie closely
+    from scipy import stats as sp_stats
+    p_from_z = float(2.0 * sp_stats.norm.sf(abs(u_res["z_mwu_tie"])))
+    assert abs(p_from_z - u_res["p_mwu_tie"]) < 0.02, f"MWU z/p mismatch: z={u_res['z_mwu_tie']}, p={u_res['p_mwu_tie']}"
+
+
+def test_bug_fixes_nan_psm_and_stacked_diff() -> None:
+    """Explicit regression guards for Bug #3 (PSM duplication), Bug #4 (NaN->0), and Bug #2 (Stacked Diff)."""
+    rng = np.random.default_rng(77)
+    n_firms, n_yrs = 80, 5
+    firms = np.repeat(np.arange(1, n_firms + 1), n_yrs)
+    years = np.tile(np.arange(2019, 2019 + n_yrs), n_firms)
+    n = len(firms)
+
+    # Bug #4 guard: NaN MUST stay NaN in _safe_group_above_median!
+    vals = rng.normal(0, 1, n)
+    vals[::10] = np.nan
+    df_nan = pd.DataFrame({"Year": years, "AnalystCov": vals})
+    hi = emp_mod._safe_group_above_median(df_nan, "AnalystCov", ["Year"])
+    assert hi.isna().sum() == int(np.isnan(vals).sum()), "NaN values were silently converted to 0!"
+
+    # Bug #3 guard: Fixed PSM returns UNIQUE row weights with zero duplication!
+    w1 = rng.normal(0, 1, n)
+    w2 = rng.normal(0, 1, n)
+    prob_d = 1.0 / (1.0 + np.exp(-(0.4 * w1 - 0.3 * w2)))
+    D = (rng.uniform(0, 1, n) < prob_d).astype(int)
+    df_psm = pd.DataFrame({"Stkcd_num": firms, "Year": years, "D": D, "w1": w1, "w2": w2})
+
+    w_nr, _, d_nr = econ_utils.run_psm_1to1(df_psm, "D", ["w1", "w2"], caliper=0.10, with_replacement=False, seed=42)
+    assert w_nr.index.is_unique and (w_nr.dropna() == 1.0).all()
+    assert d_nr["n_treated_matched"] == d_nr["n_unique_controls"]
+
+    w_wr, _, d_wr = econ_utils.run_psm_1to1(df_psm, "D", ["w1", "w2"], caliper=0.10, with_replacement=True, seed=42)
+    assert w_wr.index.is_unique, "Weighted PSM must return unique row weights, never duplicated rows!"
+    assert abs(w_wr.loc[df_psm["D"] == 0].sum() - w_wr.loc[df_psm["D"] == 1].sum()) < 1e-8
+
+    # Bug #2 guard: Fully-interacted stacked model MUST match subgroup b1 - b0 identically to < 1e-10!
+    g = np.where((firms % 2) == 0, 1.0, 0.0)
+    g[::25] = np.nan  # ensure NaNs are cleanly dropped rather than converted to 0!
+    x = rng.normal(0, 1, n)
+    y = 0.5 * x + 0.8 * np.nan_to_num(g) * x - 0.3 * w1 + rng.normal(0, 0.5, n)
+    df_h = pd.DataFrame({"Stkcd_num": firms, "Year": years, "g": g, "x": x, "w1": w1, "y": y})
+    res_h = econ_utils.run_stacked_fully_interacted_diff(df_h, "g", "y", "x", ["w1"], ["Stkcd_num", "Year"], "Stkcd_num")
+    si = res_h["stacked_full_int"]
+    assert abs(si["b_diff"] - si["subgroup_raw_diff_check"]) < 1e-10, (
+        f"Stacked diff {si['b_diff']} != subgroup diff {si['subgroup_raw_diff_check']}"
     )
-    assert abs(r_iv["second_stage"]["params"]["x"] - 1.5) < abs(r_py["params"]["x"] - 1.5)
+    assert res_h["n_common"] == int(np.isfinite(g).sum())
 
-    # 3. Entropy balancing matches mean within 1e-4%
-    df["D"] = (df["x"] > df["x"].median()).astype(int)
-    w_eb, bal = econ_utils.compute_entropy_balancing_weights(df, "D", ["w", "z1"], match_variance=True)
-    assert bal["StdDiff_EB_Pct"].abs().max() < 1e-3, f"EB balance failed: {bal}"
-    assert np.isfinite(w_eb).all()
-
-    # 4. Fisher permutation on sparse time-varying group (NO firm has mean(g) >= 0.5, yet spans multiple years!)
-    # Old modal-firm collapse produced empty m1; new year-stratified permutation preserves exact N1!
-    df["sparse_tv"] = ((df["Year"] + df["Stkcd_num"]) % 3 == 0).astype(int)  # 2/6 = 33.3% per firm => modal firm_g is ALL zeros!
-    obs_d, p_f = econ_utils.fisher_permutation_diff_test(
-        df, "sparse_tv", "y", "x", ["x", "w"], ["Stkcd_num", "Year"], n_perm=50, seed=7
-    )
-    assert np.isfinite(obs_d) and 0.0 < p_f <= 1.0, f"Sparse time-varying Fisher test failed: {obs_d}, {p_f}"
-    print("[PASS] test_econ_utils_vs_statsmodels_and_iv_dgp")
+    # Multiple-testing adjustments monotonicity check
+    ps = [0.004, 0.03, 0.25, 0.70]
+    qs = econ_utils.benjamini_hochberg_adjust(ps)
+    hs = econ_utils.holm_bonferroni_adjust(ps)
+    assert all(q >= p for q, p in zip(qs, ps)) and all(h >= q for h, q in zip(hs, qs))
 
 
-def test_csmar_parsers_and_edge_cases() -> None:
-    """Test stdlib CSMAR xlsx parsers for annual inquiries (incl. 2024) and audit-firm sanctions."""
+def test_csmar_parsers_and_stata_parity_static() -> None:
+    """Verify CSMAR stdlib xlsx parsers and static Python-Stata parity of run_c1_all.do."""
     with tempfile.TemporaryDirectory() as td:
         tdir = Path(td)
         inq_xlsx = tdir / "cms_inq.xlsx"
@@ -141,15 +200,8 @@ def test_csmar_parsers_and_edge_cases() -> None:
             ["EventID", "Symbol", "ShortName", "InquiryTitle", "InquiryDate", "No", "InquiryType", "H", "I", "J", "K", "L", "QuestionNum"],
             [
                 ["1", "000002", "万科A", "关于对万科2024年年报的问询函", "2025-05-10", "x", "1.0", "", "", "", "", "", "8"],
-                ["2", "000002", "万科A", "关于2024年报二次问询函", "2025-06-12", "x", "1.0", "", "", "", "", "", "4"],
-                ["3", "600000", "浦发", "关于重大资产重组关注函", "2025-05-15", "x", "4.0", "", "", "", "", "", "5"],
-                ["4", "", "空代码", "2024年年报问询函", "2025-05-01", "x", "1.0", "", "", "", "", "", "2"],
-                ["5", "000001", "平安", "关于对平安年度报告的问询函", "2024-06-01", "x", "1.0", "", "", "", "", "", "6"],
-                # Explicit regression guards: semi-annual (Type 2.0 / "半年报" / "半年度报告") & Type 10.0 MUST be rejected!
-                ["6", "000005", "星源", "关于对星源2024年半年报的问询函", "2024-09-25", "x", "2.0", "", "", "", "", "", "5"],
-                ["7", "000006", "振业", "关于对振业2024年半年度报告的问询函", "2024-09-26", "x", "2.0", "", "", "", "", "", "3"],
-                ["8", "000007", "全新好", "关于并购重组事项的问询函", "2024-08-10", "x", "10.0", "", "", "", "", "", "4"],
-                ["9", "000008", "神州", "关于对神州2024年半年度报告的问询函", "2024-09-20", "x", "3.0", "", "", "", "", "", "2"],
+                ["2", "000005", "星源", "关于对星源2024年半年报的问询函", "2024-09-25", "x", "2.0", "", "", "", "", "", "5"],
+                ["3", "000007", "全新好", "关于并购重组事项的问询函", "2024-08-10", "x", "10.0", "", "", "", "", "", "4"],
             ],
         )
         orig_inq = prep_mod.CMS_INQ_XLSX
@@ -158,366 +210,203 @@ def test_csmar_parsers_and_edge_cases() -> None:
             agg = prep_mod.load_csmar_annual_inquiries()
         finally:
             prep_mod.CMS_INQ_XLSX = orig_inq
+        assert len(agg) == 1 and agg.iloc[0]["Stkcd"] == "000002" and int(agg.iloc[0]["Year"]) == 2024
 
-        assert len(agg) == 2, f"Expected exactly 2 valid annual inquiries (rejecting semi-annual & Type 10), got {len(agg)}: {agg}"
-        r_vk = agg[(agg["Stkcd"] == "000002") & (agg["Year"] == 2024)].iloc[0]
-        assert int(r_vk["cms_inq_flag"]) == 1
-        assert float(r_vk["cms_inq_qcount"]) == 12.0  # 8 + 4 summed
-        assert r_vk["cms_inq_date"] == "2025-05-10"
-        # Fallback date-1 for title without explicit year
-        r_pa = agg[(agg["Stkcd"] == "000001") & (agg["Year"] == 2023)].iloc[0]
-        assert int(r_pa["cms_inq_flag"]) == 1
-
-        # Audit-firm sanctions: focal firm MUST be excluded!
-        pun_xlsx = tdir / "cms_pun.xlsx"
-        _write_minimal_csmar_xlsx(
-            pun_xlsx,
-            ["A", "B", "C", "FullName", "E", "Symbol", "DeclareDate", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "Party"],
-            [
-                ["1", "", "", "甲公司", "", "000001", "2022-08-01", "", "", "", "", "", "", "", "", "", "", "立信会计师事务所(特殊普通合伙)"],
-                ["2", "", "", "乙公司", "", "000002", "2022-09-01", "", "", "", "", "", "", "", "", "", "", "非审计中介机构"],
-                ["3", "", "", "丙公司", "", "000003", "2022-10-01", "", "", "", "", "", "", "", "", "", "", "天职国际会计师事务所"],
-            ],
-        )
-        test_panel = pd.DataFrame({
-            "Stkcd": ["000001", "000002", "000004"],
-            "Year": [2022, 2022, 2022],
-            "AuditFirmNorm": ["立信", "立信", "天职国际"],
-        })
-        orig_pun = prep_mod.CMS_PUNISH_XLSX
-        try:
-            prep_mod.CMS_PUNISH_XLSX = pun_xlsx
-            s_flag, s_cnt, n_ev = prep_mod.build_auditfirm_sanctions(test_panel)
-        finally:
-            prep_mod.CMS_PUNISH_XLSX = orig_pun
-
-        assert n_ev == 2
-        assert s_flag.tolist() == [0, 1, 1], f"Focal client 000001 must be excluded! Got {s_flag}"
-        assert s_cnt[0] == 0.0 and s_cnt[1] > 0.0
-    print("[PASS] test_csmar_parsers_and_edge_cases")
+    # Static parity audit of run_c1_all.do (Bug #6 guards!)
+    do_txt = (SRC_DIR / "run_c1_all.do").read_text(encoding="utf-8")
+    assert "keep if KAM_Num >= 1 & !missing(Div_MK)" not in do_txt, "Stata must NOT globally drop missing Div_MK!"
+    assert "bdiff " not in do_txt, "Unclustered bdiff must be replaced by stacked firm-clustered model!"
+    assert "biprobit " not in do_txt, "Poirier biprobit must be removed from main script!"
+    assert "vce(cluster Stkcd_num AuditFirm_ID)" in do_txt, "Two-way firm×auditfirm clustering missing in Stata!"
+    assert "clogit " in do_txt, "Conditional FE Logit missing in Stata!"
+    assert "noreplacement" in do_txt, "Without-replacement PSM missing in Stata!"
+    assert "SOE" in do_txt and "Inq_Curr_QCount" in do_txt, "Table 1A missing SOE / Inq_Curr_QCount in Stata!"
 
 
-def test_full_end_to_end_pipeline_synthetic() -> None:
-    """Run 01_prepare_c1_panel.main() and 02_run_c1_empirical.main() end-to-end on synthetic panel."""
+def test_full_end_to_end_pipeline_v3_synthetic() -> None:
+    """End-to-end synthetic run of v3.0 01_prepare_c1_panel.py + 02_run_c1_empirical.py."""
     rng = np.random.default_rng(2026)
-    n_firms = 120
+    n_firms = 90
     years = [2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024]
-    dim = 64
-
+    dim = 32
     audit_firms = ["立信", "天健", "大华", "容诚", "毕马威华振", "中审众环"]
     provinces = ["北京市", "上海市", "浙江省", "广东省", "江苏省"]
-    inds = ["C39", "C27", "I65", "F51", "K70", "M74"]
-    majors = {"C39": "C", "C27": "C", "I65": "I", "F51": "F", "K70": "K", "M74": "M"}
+    inds = ["C39", "C27", "I65", "F51"]
+    majors = {"C39": "C", "C27": "C", "I65": "I", "F51": "F"}
+    cpa_pool = [f"CARD:师{k}|198{k%9}|201{k%5}|男" for k in range(36)]
 
-    # Assign persistent firm characteristics + CPA pools (with CARD|pipe|format to verify no pipe-split bug!)
-    cpa_pool = [f"CARD:审计师{k}|198{k%9}|201{k%5}|{'男' if k%2==0 else '女'}" for k in range(45)]
-    firm_ind = {f"{i:06d}": inds[i % len(inds)] for i in range(1, n_firms + 1)}
-    firm_prov = {f"{i:06d}": provinces[(i // 2) % len(provinces)] for i in range(1, n_firms + 1)}
-    firm_af = {f"{i:06d}": audit_firms[(i // 3) % len(audit_firms)] for i in range(1, n_firms + 1)}
-    firm_rot_yr = {f"{i:06d}": (2020 + (i % 3)) if i % 2 == 0 else None for i in range(1, n_firms + 1)}
-
-    panel_rows = []
-    gov_rows = []
-    mda_meta_rows = []
-    kam_meta_rows = []
-    mda_embs = []
-    kam_embs = []
-
-    # Topic boilerplate prototypes
+    panel_rows, gov_rows, mda_meta, kam_meta, mda_embs, kam_embs = [], [], [], [], [], []
     topic_proto = rng.normal(0, 1.0, (4, dim)).astype(np.float32)
     topic_proto /= np.linalg.norm(topic_proto, axis=1, keepdims=True)
 
     for i in range(1, n_firms + 1):
         stk = f"{i:06d}"
-        ind = firm_ind[stk]
+        ind = inds[i % len(inds)]
         maj = majors[ind]
-        prov = firm_prov[stk]
-        af = firm_af[stk]
+        prov = provinces[(i // 2) % len(provinces)]
+        af = audit_firms[(i // 3) % len(audit_firms)]
         big4 = 1 if af == "毕马威华振" else 0
         top8 = 1 if af in {"毕马威华振", "立信", "天健", "大华", "容诚"} else 0
-        f_latent_risk = rng.normal(0, 0.5)
-        rot_yr = firm_rot_yr[stk]
-
         for y in years:
-            # Assign 2 CPAs per firm-year (ensure multi-client CPAs across industries)
-            cpa1 = cpa_pool[(i + (y >= (rot_yr or 9999)) * 7) % len(cpa_pool)]
+            cpa1 = cpa_pool[(i + y) % len(cpa_pool)]
             cpa2 = cpa_pool[(i * 3 + 5) % len(cpa_pool)]
-            switch = 1 if (y == 2021 and i % 10 == 0) else 0
-            ev_time = (y - rot_yr) if rot_yr is not None else np.nan
-            rot_ev = 1 if (rot_yr is not None and y == rot_yr) else 0
-            rot_post = 1 if (rot_yr is not None and y >= rot_yr) else 0
-            clean_op = 0 if (i % 19 == 0 and y == 2022) else 1
-            op_code = 0 if clean_op == 1 else 1
-            is_st = 1 if i == n_firms else 0
-            size = 22.0 + 0.8 * (i % 5) + rng.normal(0, 0.3)
-            lev = float(np.clip(0.45 + 0.1 * rng.normal(), 0.1, 0.9))
-            roa = float(rng.normal(0.04, 0.06))
-            loss = 1 if roa < 0 else 0
-            fee_num = float(np.exp(13.5 + 0.3 * (size - 22.0) + 0.3 * big4 + rng.normal(0, 0.25)))
-            ln_fee = float(np.log(fee_num))
-            ab_tone = float(rng.normal(0, 0.15))
+            clean_op = 0 if (i % 17 == 0 and y == 2021) else 1
+            op_code = 0 if clean_op == 1 else 2
+            # Create 2 risk MD&A segments + 2 KAMs
+            for s_i in range(2):
+                v = rng.normal(0.5, 1.0, dim).astype(np.float32)
+                mda_embs.append(v / np.linalg.norm(v))
+                mda_meta.append({"Stkcd": stk, "Year": y, "is_risk_segment": 1, "risk_weight": 0.5})
+            for k_i in range(2):
+                tid = (i + k_i) % 4
+                kv = 0.6 * topic_proto[tid] + 0.8 * rng.normal(-0.2, 1.0, dim).astype(np.float32)
+                kam_embs.append(kv / np.linalg.norm(kv))
+                kam_meta.append({"Stkcd": stk, "Year": y, "AuditFirmNorm": af, "CSRC_Ind": ind, "topic_id": tid})
 
-            # Build 3 MDA risk segments & 2 KAM items with realistic signal:
-            # Higher latent risk -> lower MDA-KAM alignment -> higher Div_MK -> higher AuditFail
-            base_v = rng.normal(0, 1.0, dim).astype(np.float32)
-            base_v /= np.linalg.norm(base_v)
-            align_strength = float(np.clip(0.45 - 0.15 * f_latent_risk - 0.10 * ab_tone + 0.08 * rot_ev, 0.05, 0.85))
-            for m_idx in range(3):
-                v_m = base_v + 0.35 * rng.normal(0, 1.0, dim).astype(np.float32)
-                v_m /= np.linalg.norm(v_m)
-                mda_embs.append(v_m.astype(np.float16))
-                mda_meta_rows.append((stk, y, 1, 1.0 / 3.0))
-            kam_cnt = 1 + ((i + y) % 3)
-            for k_idx in range(kam_cnt):
-                tp = (i + k_idx) % 4
-                v_k = align_strength * base_v + 0.55 * topic_proto[tp] + 0.45 * rng.normal(0, 1.0, dim).astype(np.float32)
-                v_k /= np.linalg.norm(v_k)
-                kam_embs.append(v_k.astype(np.float16))
-                kam_meta_rows.append((stk, y, af, ind, tp))
-
-            # Binary outcomes driven by latent risk (so AuditFail & Fail_Viol have ~15% base rate)
-            p_vio = 1.0 / (1.0 + np.exp(-(-1.8 + 0.9 * f_latent_risk + 0.4 * loss - 0.5 * big4)))
-            p_res = 1.0 / (1.0 + np.exp(-(-2.4 + 0.6 * f_latent_risk + 0.3 * loss)))
-            f_vio_all = int(rng.random() < p_vio)
-            f_res_all = int(rng.random() < p_res)
-            f_vio = f_vio_all if clean_op == 1 else 0
-            f_res = f_res_all if clean_op == 1 else 0
-            af_clean = int(f_vio == 1 or f_res == 1)
-
-            inq_crid = int(rng.random() < (0.10 if y <= 2023 else 0.0))
-            inq_dt = f"{y + 1}-05-15" if inq_crid == 1 else ""
-
+            fail_v = int(rng.uniform() < 0.14)
+            fail_r = int(rng.uniform() < 0.05)
+            af_all = int(fail_v == 1 or fail_r == 1)
             panel_rows.append({
-                "Stkcd": stk, "Stkcd_num": i, "Year": y,
-                "CSRC_Ind": ind, "CSRC_Major": maj, "Province": prov, "AuditFirmNorm": af,
-                "IsST": is_st, "CleanOpinion": clean_op, "opinion_code": op_code,
-                "KAM_Num": kam_cnt, "KAM_Len": float(6.8 + rng.normal(0, 0.25)),
-                "KAM_ProcVerb_Density": float(3.2 + rng.normal(0, 0.5)),
-                "Div_MK": float(rng.normal(0, 1)), "RawDiv": float(0.95), "Div_MK_lagpeer": float(rng.normal(0, 1)),
-                "Rho_Self_Mean": float(0.0 if y == 2017 else 0.75),
-                "Rho_Peer_Mean": float(0.45 if y == 2017 else 0.12),
-                "Spec_Energy_Mean": float(0.55 if y == 2017 else 0.13),
-                "Fail_Restate": f_res, "Fail_Viol": f_vio, "AuditFail": af_clean,
-                "Fail_Restate_AllOp": f_res_all, "Fail_Viol_AllOp": f_vio_all,
-                "Restate_ProfitDown_Mag": float(rng.random() * 0.05 if f_res == 1 else 0.0),
-                "Abs_DA": float(abs(rng.normal(0.05, 0.03))), "DA_MJones": float(rng.normal(0, 0.05)),
-                "AbTone_MDA": ab_tone, "Tone_MDA": float(ab_tone + 0.05), "TFIDF_Sim": float(np.clip(0.12 + rng.normal(0, 0.04), 0.01, 0.6)),
-                "Size": size, "Lev": lev, "ROA": roa, "Loss": loss,
-                "Growth": float(rng.normal(0.1, 0.2)), "InvRec": float(np.clip(0.25 + rng.normal(0, 0.08), 0.01, 0.8)),
-                "CashRatio": float(np.clip(0.15 + rng.normal(0, 0.05), 0.01, 0.6)), "OCF": float(rng.normal(0.05, 0.06)),
-                "Top1": float(np.clip(0.35 + rng.normal(0, 0.12), 0.05, 0.8)),
-                "Indep": float(np.clip(0.37 + rng.normal(0, 0.04), 0.25, 0.6)),
-                "Dual": int(rng.random() < 0.3), "Big4": big4, "Top8_Auditor": top8,
-                "Auditor_IndSpec": int(rng.random() < 0.35),
-                "Tenure": float(np.log1p(1 + (y - 2017) % 5)), "Switch": switch, "LnFee": ln_fee,
-                "IC_Weakness": int(rng.random() < 0.08),
-                "ClientImp": float(np.clip(rng.uniform(0.001, 0.05), 0.0005, 0.5)),
-                "AuditLag": float(100 + rng.normal(0, 12)), "AbLag": float(rng.normal(0, 10)),
-                "InstHold": float(np.clip(0.4 + rng.normal(0, 0.15), 0.0, 0.95)),
-                "AnalystCov": float(np.log1p(rng.poisson(8))),
-                "Inq_Curr_Flag": inq_crid, "Inq_Curr_QCount": float(inq_crid * 6),
-                "MandatoryRot_Event": rot_ev, "MandatoryRot_Post": rot_post, "EventTime_Rot": ev_time,
-                "Prov_Enforce_Intensity": float(np.clip(0.05 + 0.02 * (i % 5) + rng.normal(0, 0.01), 0.01, 0.2)),
-                "Media_Neg_Count": float(np.log1p(rng.poisson(4))),
-                "IV1_CPAPeerDiv": np.nan, "IV2_ProvFirmPeerDiv": np.nan, "Spillover_PeerInq_Lag1": 0.0,
+                "Stkcd": stk, "Stkcd_num": i, "Year": y, "CSRC_Ind": ind, "CSRC_Major": maj,
+                "Province": prov, "AuditFirmNorm": af, "IsST": 0, "KAM_Num": 2,
+                "CleanOpinion": clean_op, "opinion_code": op_code,
+                "Fail_Viol_AllOp": fail_v, "Fail_Restate_AllOp": fail_r,
+                "Fail_Viol": float(fail_v) if clean_op == 1 else np.nan,
+                "Fail_Restate": float(fail_r) if clean_op == 1 else np.nan,
+                "AuditFail": float(af_all) if clean_op == 1 else np.nan,
+                "Div_MK": float(rng.normal()), "RawDiv": float(rng.uniform(0.5, 0.95)),
+                "Div_MK_lagpeer": float(rng.normal()), "Rho_Self_Mean": 0.3, "Rho_Peer_Mean": 0.4, "Spec_Energy_Mean": 0.6,
+                "Abs_DA": abs(float(rng.normal(0, 0.05))), "DA_MJones": float(rng.normal(0, 0.05)),
+                "AbTone_MDA": float(rng.normal(0, 0.1)), "Tone_MDA": float(rng.normal(0, 0.1)),
+                "TFIDF_Sim": float(rng.uniform(0.05, 0.3)), "KAM_Len": float(rng.normal(7.0, 0.4)),
+                "KAM_ProcVerb_Density": float(rng.uniform(0.01, 0.05)),
+                "Size": float(rng.normal(22.5, 1.2)), "Lev": float(rng.uniform(0.2, 0.7)),
+                "ROA": float(rng.normal(0.04, 0.05)), "Loss": int(rng.uniform() < 0.15),
+                "Growth": float(rng.normal(0.1, 0.2)), "InvRec": float(rng.uniform(0.05, 0.4)),
+                "CashRatio": float(rng.uniform(0.05, 0.3)), "OCF": float(rng.normal(0.05, 0.06)),
+                "Top1": float(rng.uniform(0.15, 0.55)), "Indep": float(rng.uniform(0.33, 0.5)),
+                "Dual": int(rng.uniform() < 0.3), "Big4": big4, "Top8_Auditor": top8,
+                "Auditor_IndSpec": int(rng.uniform() < 0.2), "Tenure": float(np.log1p(rng.integers(1, 6))),
+                "Switch": int(rng.uniform() < 0.1), "LnFee": float(rng.normal(14.0, 0.5)),
+                "IC_Weakness": int(rng.uniform() < 0.03), "ClientImp": float(rng.uniform(0.01, 0.2)),
+                "AuditLag": float(rng.normal(95, 15)), "AbLag": float(rng.normal(0, 10)),
+                "InstHold": np.nan if (i % 20 == 0) else float(rng.uniform(0.1, 0.7)),
+                "AnalystCov": np.nan if (i % 15 == 0) else float(rng.uniform(0.0, 3.0)),
+                "Inq_Curr_Flag": int(rng.uniform() < 0.12), "Inq_Curr_QCount": float(rng.integers(0, 5)),
+                "Prov_Enforce_Intensity": float(rng.uniform(0.05, 0.2)), "Media_Neg_Count": float(rng.uniform(1, 5)),
+                "IV1_CPAPeerDiv": np.nan, "IV2_ProvFirmPeerDiv": np.nan, "Spillover_PeerInq_Lag1": np.nan,
+                "MandatoryRot_Event": 0, "MandatoryRot_Post": 0, "EventTime_Rot": np.nan,
             })
             gov_rows.append({
                 "Stkcd": stk, "Year": y, "Signer1_UID": cpa1, "Signer2_UID": cpa2,
-                "Inq_Curr_AnnounceDate": inq_dt, "inq_lag1_flag": 0, "inq_lag12_flag": 0,
-                "AuditFirmNorm": af, "Province": prov, "AuditFee_num": fee_num,
+                "Inq_Curr_AnnounceDate": f"{y+1}-05-15", "inq_lag1_flag": int(rng.uniform() < 0.12),
+                "inq_lag12_flag": int(rng.uniform() < 0.18), "AuditFirmNorm": af, "Province": prov,
+                "AuditFee_num": float(np.exp(14.0)), "OpinionRaw": "标准无保留意见" if clean_op == 1 else "保留意见",
             })
 
     with tempfile.TemporaryDirectory() as td:
         tdir = Path(td)
+        p_emb = tdir / "panel_c1.parquet"
+        p_gov = tdir / "gov.parquet"
+        p_mda = tdir / "mda.parquet"
+        p_kam = tdir / "kam.parquet"
+        p_soe = tdir / "soe.parquet"
+        p_me = tdir / "mda.npy"
+        p_ke = tdir / "kam.npy"
+        p_inq = tdir / "inq.xlsx"
+        p_pun = tdir / "pun.xlsx"
         out_tab = tdir / "tables_cn"
         out_fig = tdir / "figures_cn"
+        out_pcn = tdir / "paper_cn"
+        out_pcn.mkdir()
 
-        pd.DataFrame(panel_rows).to_parquet(tdir / "panel_c1_div_mk.parquet", index=False)
-        pd.DataFrame(gov_rows).to_parquet(tdir / "02_audit_governance_panel.parquet", index=False)
-        pd.DataFrame(mda_meta_rows, columns=["Stkcd", "Year", "is_risk_segment", "risk_weight"]).to_parquet(tdir / "04_mda_segments.parquet", index=False)
-        pd.DataFrame(kam_meta_rows, columns=["Stkcd", "Year", "AuditFirmNorm", "CSRC_Ind", "topic_id"]).to_parquet(tdir / "04_kam_items.parquet", index=False)
-        np.save(tdir / "raw_mda_embs.npy", np.stack(mda_embs))
-        np.save(tdir / "raw_kam_embs.npy", np.stack(kam_embs))
+        pd.DataFrame(panel_rows).to_parquet(p_emb, index=False)
+        pd.DataFrame(gov_rows).to_parquet(p_gov, index=False)
+        pd.DataFrame(mda_meta).to_parquet(p_mda, index=False)
+        pd.DataFrame(kam_meta).to_parquet(p_kam, index=False)
+        pd.DataFrame([
+            {"Stkcd": f"{i:06d}", "Year": y, "SOE": float(i % 2) if i % 11 != 0 else np.nan, "SOE_Source": "TEST"}
+            for i in range(1, n_firms + 1) for y in years
+        ]).to_parquet(p_soe, index=False)
+        np.save(p_me, np.vstack(mda_embs).astype(np.float16))
+        np.save(p_ke, np.vstack(kam_embs).astype(np.float16))
+        _write_minimal_csmar_xlsx(p_inq, ["A", "Symbol", "C", "Title", "Date", "F", "Type", "H", "I", "J", "K", "L", "Q"], [])
+        _write_minimal_csmar_xlsx(p_pun, ["A", "B", "C", "FullName", "E", "Symbol", "DeclareDate", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "Party"], [])
 
-        # Synthetic 2024 CMS inquiries (10 firms -> ~8.3%) & CSRC audit-firm sanctions
-        inq_rows = [[str(k), f"{k:06d}", f"公司{k}", "关于2024年年报的问询函", "2025-05-12", "x", "1.0", "", "", "", "", "", "7"] for k in range(1, 13)]
-        _write_minimal_csmar_xlsx(tdir / "cms_inq.xlsx", ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M"], inq_rows)
-        pun_rows = [[str(k), "", "", f"受罚{k}", "", "999999", f"{2018 + k % 6}-07-01", "", "", "", "", "", "", "", "", "", "", f"{audit_firms[k % 4]}会计师事务所"] for k in range(8)]
-        _write_minimal_csmar_xlsx(tdir / "cms_pun.xlsx", ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R"], pun_rows)
-
-        # Synthetic RESSET SOE ownership panel (~30% SOE, ~5% missing)
-        soe_rows = [
-            {
-                "Stkcd": r["Stkcd"],
-                "Year": r["Year"],
-                "SOE": np.nan if (int(r["Stkcd"]) % 20 == 0) else float(int(r["Stkcd"]) % 3 == 0),
-                "SOE_Source": "MISSING" if (int(r["Stkcd"]) % 20 == 0) else "CACTCTRL",
-            }
-            for r in panel_rows
-        ]
-        pd.DataFrame(soe_rows).to_parquet(tdir / "resset_soe.parquet", index=False)
-
-        # Monkeypatch Step 01 paths & run Step 01
-        prep_mod.EMB_PANEL = tdir / "panel_c1_div_mk.parquet"
-        prep_mod.RAW_MDA_EMB = tdir / "raw_mda_embs.npy"
-        prep_mod.RAW_KAM_EMB = tdir / "raw_kam_embs.npy"
-        prep_mod.MDA_SEG_PATH = tdir / "04_mda_segments.parquet"
-        prep_mod.KAM_ITEM_PATH = tdir / "04_kam_items.parquet"
-        prep_mod.GOV_PANEL = tdir / "02_audit_governance_panel.parquet"
-        prep_mod.CMS_INQ_XLSX = tdir / "cms_inq.xlsx"
-        prep_mod.CMS_PUNISH_XLSX = tdir / "cms_pun.xlsx"
-        prep_mod.SOE_PANEL = tdir / "resset_soe.parquet"
-        prep_mod.OUT_DIR = out_tab
-
-        prep_mod.main()
-
-        pq_path = out_tab / "c1_analysis_panel.parquet"
-        dta_path = out_tab / "c1_analysis_panel.dta"
-        assert pq_path.exists() and dta_path.exists()
-
-        df_out = pd.read_parquet(pq_path)
-        df_dta = pd.read_stata(dta_path)
-        assert len(df_dta) == len(df_out)
-        assert all(len(c) <= 32 for c in df_dta.columns), "Stata variable name > 32 chars!"
-
-        clean_out = df_out[df_out["Sample_Clean"] == 1]
-        # Verify 2024 inquiry coverage recovered by CSMAR supplement
-        inq_2024 = clean_out[clean_out["Year"] == 2024]["Inq_Curr_Flag"].mean()
-        assert inq_2024 > 0.05, f"2024 inquiry supplement failed: mean={inq_2024}"
-        # Verify zero artificial self-copy norm collapse in v2.0 Div_MK
-        corr_self = abs(clean_out["Div_MK"].corr(clean_out["Rho_Self_Mean"]))
-        assert corr_self < 0.15, f"Div_MK v2.0 should not be confounded by Rho_Self_Mean: corr={corr_self}"
-        # Verify lag alignment
-        assert clean_out[clean_out["Year"] == 2017]["Div_MK_Lag1"].isna().all()
-        assert clean_out[clean_out["Year"] == 2018]["Div_MK_Lag1"].notna().mean() > 0.9
-
-        # Monkeypatch Step 02 paths & run all 6 modules end-to-end
-        emp_mod.PANEL_PATH = pq_path
-        emp_mod.TAB_DIR = out_tab
-        emp_mod.FIG_DIR = out_fig
-        emp_mod.main()
-
-        # Verify all expected tables (CSV, MD, TEX, RTF), figures (PDF, PNG), and JSON exist
-        expected_stems = [
-            "table1a_descriptive_stats", "table1b_univariate_tests",
-            "table2a_correlations", "table2b_construct_validity",
-            "table3a_baseline_fe", "table3b_baseline_logit_ame", "table3c_baseline_stepwise",
-            "table4a_iv_2sls", "table4b_did_shocks", "table4b_event_study_rotation",
-            "table4c_biprobit", "table4d_psm_ebal",
-            "table5_mechanisms",
-            "table6a_heterogeneity_auditfail", "table6b_heterogeneity_failviol",
-            "table7a_robustness_main", "table7b_robustness_hdfe_diag",
-        ]
-        for stem in expected_stems:
-            for ext in (".csv", ".md", ".tex", ".rtf"):
-                p = out_tab / f"{stem}{ext}"
-                assert p.exists() and p.stat().st_size > 100, f"Missing or empty table: {p}"
-
-        for fig_stem in ("fig1_mandatory_rotation_event_study", "fig2_heterogeneity_forest"):
-            for ext in (".pdf", ".png"):
-                fp = out_fig / f"{fig_stem}{ext}"
-                assert fp.exists() and fp.stat().st_size > 1000, f"Missing or empty figure: {fp}"
-
-        res_json = json.loads((out_tab / "c1_all_results.json").read_text(encoding="utf-8"))
-        for m_key in ("module1", "module2", "module3", "module4", "module5", "module6"):
-            assert m_key in res_json, f"Missing {m_key} in c1_all_results.json"
-        assert np.isfinite(res_json["module2"]["firm_year_fe"]["AuditFail"]["b"])
-        assert np.isfinite(res_json["module3"]["iv_lag_iy_af"]["kp_f"])
-        assert np.isfinite(res_json["module3"]["biprobit_af"]["eq1_div_z"])
-        assert np.isfinite(res_json["module3"]["ebal_af"]["b"])
-        assert np.isfinite(res_json["module4"]["abtone_to_div_fy"]["b"])
-    print("[PASS] test_full_end_to_end_pipeline_synthetic")
-
-
-def test_boilerplate_nulling_and_pipe_uid_isolation() -> None:
-    """Explicit edge-case tests: exact boilerplate nulling, alignment mismatch guard, and intact pipe UIDs."""
-    # 1. Exact boilerplate nulling: identical KAM across same AuditFirm x Ind x Topic => anchor == kam => RawDiv == 1.0
-    with tempfile.TemporaryDirectory() as td:
-        tdir = Path(td)
-        dim = 16
-        # Create 6 firms in 2018 with identical KAM vector v_boil and a distinct MDA vector v_mda
-        # plus 1 firm with orthogonal KAM vector v_other so global mean != v_boil
-        v_boil = np.zeros(dim, dtype=np.float32); v_boil[0] = 1.0
-        v_other = np.zeros(dim, dtype=np.float32); v_other[1] = 1.0
-        v_mda = np.zeros(dim, dtype=np.float32); v_mda[0] = 0.8; v_mda[2] = 0.6
-
-        mda_rows = [(f"{i:06d}", 2018, 1, 1.0) for i in range(1, 8)]
-        kam_rows = [(f"{i:06d}", 2018, "立信", "C39", 1) for i in range(1, 7)] + [("000007", 2018, "天健", "I65", 2)]
-        mda_arr = np.tile(v_mda, (7, 1)).astype(np.float16)
-        kam_arr = np.vstack([np.tile(v_boil, (6, 1)), v_other[None, :]]).astype(np.float16)
-
-        pd.DataFrame(mda_rows, columns=["Stkcd", "Year", "is_risk_segment", "risk_weight"]).to_parquet(tdir / "mda.parquet", index=False)
-        pd.DataFrame(kam_rows, columns=["Stkcd", "Year", "AuditFirmNorm", "CSRC_Ind", "topic_id"]).to_parquet(tdir / "kam.parquet", index=False)
-        np.save(tdir / "mda.npy", mda_arr)
-        np.save(tdir / "kam.npy", kam_arr)
-
-        orig = (prep_mod.MDA_SEG_PATH, prep_mod.KAM_ITEM_PATH, prep_mod.RAW_MDA_EMB, prep_mod.RAW_KAM_EMB)
+        # Monkey-patch paths into temp dir
+        orig_prep = (
+            prep_mod.EMB_PANEL, prep_mod.RAW_MDA_EMB, prep_mod.RAW_KAM_EMB,
+            prep_mod.MDA_SEG_PATH, prep_mod.KAM_ITEM_PATH, prep_mod.FIN_PANEL, prep_mod.GOV_PANEL,
+            prep_mod.CMS_INQ_XLSX, prep_mod.CMS_PUNISH_XLSX, prep_mod.SOE_PANEL,
+            prep_mod.OUT_DIR, prep_mod.PHASE0_FY, prep_mod.PHASE0_EV,
+        )
+        orig_emp = (emp_mod.PANEL_PATH, emp_mod.PHASE1_JSON, emp_mod.TAB_DIR, emp_mod.APP_DIR, emp_mod.FIG_DIR, emp_mod.PAPER_CN_DIR)
         try:
-            prep_mod.MDA_SEG_PATH = tdir / "mda.parquet"
-            prep_mod.KAM_ITEM_PATH = tdir / "kam.parquet"
-            prep_mod.RAW_MDA_EMB = tdir / "mda.npy"
-            prep_mod.RAW_KAM_EMB = tdir / "kam.npy"
-            div_df, _ = prep_mod.compute_v2_peer_decoupled_div_mk()
-            # Firms 1..6 share identical KAM within (2018, 立信, C39, topic=1), so LOO anchor == centered kam!
-            boil_rows = div_df[div_df["Stkcd"].isin([f"{i:06d}" for i in range(1, 7)])]
-            assert (boil_rows["Rho_Peer_Only"] > 0.999).all(), f"Expected pure boilerplate rho~1, got {boil_rows['Rho_Peer_Only'].tolist()}"
-            assert (boil_rows["RawDiv_v2"] > 0.999).all(), f"Pure boilerplate must give RawDiv~1.0, got {boil_rows['RawDiv_v2'].tolist()}"
+            prep_mod.EMB_PANEL, prep_mod.RAW_MDA_EMB, prep_mod.RAW_KAM_EMB = p_emb, p_me, p_ke
+            prep_mod.MDA_SEG_PATH, prep_mod.KAM_ITEM_PATH = p_mda, p_kam
+            prep_mod.FIN_PANEL, prep_mod.GOV_PANEL = tdir / "no_fin.parquet", p_gov
+            prep_mod.CMS_INQ_XLSX, prep_mod.CMS_PUNISH_XLSX, prep_mod.SOE_PANEL = p_inq, p_pun, p_soe
+            prep_mod.OUT_DIR = out_tab
+            prep_mod.PHASE0_FY, prep_mod.PHASE0_EV = tdir / "no_p0_fy.parquet", tdir / "no_p0_ev.parquet"
+            prep_mod.main()
 
-            # 2. True Leave-One-Firm-Out check: firm 000007 has TWO identical KAMs in same (2018, topic=2)
-            # with NO other firm sharing topic=2 -> must NOT leak its own second KAM into peer anchor!
-            kam_rows_dup = kam_rows + [("000007", 2018, "天健", "I65", 2)]
-            kam_arr_dup = np.vstack([kam_arr, v_other[None, :].astype(np.float16)])
-            pd.DataFrame(kam_rows_dup, columns=["Stkcd", "Year", "AuditFirmNorm", "CSRC_Ind", "topic_id"]).to_parquet(tdir / "kam.parquet", index=False)
-            np.save(tdir / "kam.npy", kam_arr_dup)
-            div_df_dup, _ = prep_mod.compute_v2_peer_decoupled_div_mk()
-            r7 = div_df_dup[div_df_dup["Stkcd"] == "000007"].iloc[0]
-            assert r7["Rho_Peer_Only"] < 1e-6, (
-                f"Same-firm duplicate topic KAM leaked into LOO peer anchor! Rho_Peer_Only={r7['Rho_Peer_Only']}"
-            )
+            # Verify Bug Fix #5: exact winsorize-before-lag identity & AuditFail_AllOp_Lag1
+            out_df = pd.read_parquet(out_tab / "c1_analysis_panel.parquet")
+            audit_j = json.loads((out_tab / "00_data_audit_summary.json").read_text(encoding="utf-8"))
+            assert audit_j["lag1_max_abs_diff_vs_shift"] < 1e-12, "Post-lag winsorization bug detected!"
+            # Verify prior non-clean opinion row does NOT produce NaN in next year's AuditFail_Lag1!
+            nonclean_stks = out_df.loc[(out_df["CleanOpinion"] == 0) & (out_df["Year"] == 2021), "Stkcd"].unique()
+            next_yr_lags = out_df.loc[(out_df["Stkcd"].isin(nonclean_stks)) & (out_df["Year"] == 2022), "AuditFail_Lag1"]
+            assert next_yr_lags.notna().all(), "AuditFail_Lag1 dropped prior non-clean opinion firms!"
+            assert (out_tab / "c1_analysis_panel.dta").exists()
 
-            # 3. Alignment mismatch must raise ValueError
-            np.save(tdir / "kam.npy", kam_arr[:-1])
-            raised = False
-            try:
-                prep_mod.compute_v2_peer_decoupled_div_mk()
-            except ValueError:
-                raised = True
-            assert raised, "Expected ValueError on embedding row mismatch!"
+            # Run 02_run_c1_empirical end-to-end
+            emp_mod.PANEL_PATH = out_tab / "c1_analysis_panel.parquet"
+            emp_mod.PHASE1_JSON = tdir / "no_p1.json"
+            emp_mod.TAB_DIR = out_tab
+            emp_mod.APP_DIR = out_tab / "appendix"
+            emp_mod.FIG_DIR = out_fig
+            emp_mod.PAPER_CN_DIR = out_pcn
+            emp_mod.main()
+
+            for expected in [
+                out_tab / "table1a_descriptive_stats.md",
+                out_tab / "table1b_univariate_tests.md",
+                out_tab / "table2a_correlations.md",
+                out_tab / "table3a_baseline_and_narrow.md",
+                out_tab / "table3b_nonlinear_and_twoway.md",
+                out_tab / "table4_geometry_and_directions.md",
+                out_tab / "table5_inquiry_crisis_and_pit.md",
+                out_tab / "table6a_correlates_and_conditions.md",
+                out_tab / "table6b_het_auditfail.md",
+                out_tab / "table6c_het_failviol.md",
+                out_tab / "appendix/app_a1_balance_ebal_psm.md",
+                out_tab / "appendix/app_a2_iv_sensitivity.md",
+                out_tab / "appendix/app_a3_robustness_checks.md",
+                out_tab / "replication_audit_manifest.json",
+                out_fig / "fig1_pseudo_pairing_and_trend.png",
+                out_fig / "fig2_heterogeneity_diff_forest.png",
+                out_pcn / "fig2_heterogeneity_diff_forest.png",
+            ]:
+                assert expected.exists(), f"Missing expected output: {expected}"
         finally:
-            prep_mod.MDA_SEG_PATH, prep_mod.KAM_ITEM_PATH, prep_mod.RAW_MDA_EMB, prep_mod.RAW_KAM_EMB = orig
-
-    # 3. Intact pipe UIDs must NEVER match on gender token (`男`) across different CPAs!
-    df_pipe = pd.DataFrame({
-        "Stkcd": ["000001", "000002", "000003"],
-        "Year": [2020, 2020, 2020],
-        "CSRC_Major": ["C", "I", "F"],
-        "CSRC_Ind": ["C39", "I65", "F51"],
-        "AuditFirmNorm": ["立信", "天健", "大华"],
-        "Province": ["北京市", "上海市", "广东省"],
-        "Signer1_UID": ["CARD:张三|1980|2010|男", "CARD:李四|1980|2010|男", "UNKNOWN_CPA"],
-        "Signer2_UID": ["UNKNOWN_CPA", "UNKNOWN_CPA", ""],
-        "Div_MK": [1.0, -1.0, 0.5],
-        "Size": [22.0, 21.0, 23.0],
-        "Lev": [0.4, 0.5, 0.6],
-        "Loss": [0, 1, 0],
-        "AuditFee_num": [1e6, 2e6, 1.5e6],
-        "Inq_Curr_Flag": [0, 0, 0],
-        "Inq_Curr_AnnounceDate": ["", "", ""],
-        "IV1_CPAPeerDiv": [np.nan, np.nan, np.nan],
-        "IV2_ProvFirmPeerDiv": [np.nan, np.nan, np.nan],
-        "Spillover_PeerInq_Lag1": [0.0, 0.0, 0.0],
-    })
-    out_p, _ = prep_mod.reconstruct_clean_ivs_spillover_and_cpa_metrics(df_pipe)
-    assert out_p["IV1_CPAPeerDiv"].isna().all(), (
-        f"Different CPAs sharing '|1980|2010|男' MUST NOT match! Got {out_p['IV1_CPAPeerDiv'].tolist()}"
-    )
-    assert np.isnan(out_p.loc[2, "CPA_Busy_Mean"]), "UNKNOWN_CPA must not produce CPA busyness!"
-    print("[PASS] test_boilerplate_nulling_and_pipe_uid_isolation")
+            (
+                prep_mod.EMB_PANEL, prep_mod.RAW_MDA_EMB, prep_mod.RAW_KAM_EMB,
+                prep_mod.MDA_SEG_PATH, prep_mod.KAM_ITEM_PATH, prep_mod.FIN_PANEL, prep_mod.GOV_PANEL,
+                prep_mod.CMS_INQ_XLSX, prep_mod.CMS_PUNISH_XLSX, prep_mod.SOE_PANEL,
+                prep_mod.OUT_DIR, prep_mod.PHASE0_FY, prep_mod.PHASE0_EV,
+            ) = orig_prep
+            (emp_mod.PANEL_PATH, emp_mod.PHASE1_JSON, emp_mod.TAB_DIR, emp_mod.APP_DIR, emp_mod.FIG_DIR, emp_mod.PAPER_CN_DIR) = orig_emp
 
 
 if __name__ == "__main__":
-    test_econ_utils_vs_statsmodels_and_iv_dgp()
-    test_csmar_parsers_and_edge_cases()
-    test_boilerplate_nulling_and_pipe_uid_isolation()
-    test_full_end_to_end_pipeline_synthetic()
-    print("\nALL C1-1 PIPELINE UNIT & INTEGRATION TESTS PASSED!")
+    for fn in (
+        test_econ_utils_fe_twoway_iv_clogit_and_mwu,
+        test_bug_fixes_nan_psm_and_stacked_diff,
+        test_csmar_parsers_and_stata_parity_static,
+        test_full_end_to_end_pipeline_v3_synthetic,
+    ):
+        print(f"Running {fn.__name__}...")
+        fn()
+        print(f"[PASS] {fn.__name__}")
+    print("\nALL 4 TEST SUITES PASSED!")

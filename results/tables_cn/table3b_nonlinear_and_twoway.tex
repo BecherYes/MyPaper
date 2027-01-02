@@ -1,0 +1,28 @@
+\begin{table}[htbp]
+\centering
+\small
+\caption{表3 Panel B：高维交互固定效应、公司×事务所双向聚类与非线性（Logit AME / 条件固定效应 Logit）核对}
+\label{tab:table3b_nonlinear_and_twoway}
+\begin{tabular}{lcccccccc}
+\toprule
+变量 & (1) AF Firm+Ind×Yr & (2) Viol Firm+Ind×Yr & (3) AF 双向聚类 & (4) Viol 双向聚类 & (5) AF Ind+Yr LPM & (6) AF Ind+Yr Logit AME & (7) AF 条件Logit(斜率) & (8) Viol 条件Logit(斜率) \\
+\midrule
+Div\_MK & 0.0071*** & 0.0066*** & 0.0076*** & 0.0070*** & 0.0086*** & 0.0092*** & 0.1076*** & 0.1751*** \\
+ & (2.69) & (2.65) & (3.03) & (2.74) & (3.53) & (3.71) & (3.14) & (4.18) \\
+AbTone\_MDA & -0.0323 & -0.0236 & -0.0256 & -0.0157 & -0.0469* & -0.0426* & -0.2033 & -0.6255 \\
+ & (-0.89) & (-0.69) & (-0.78) & (-0.51) & (-1.83) & (-1.77) & (-0.51) & (-1.33) \\
+TFIDF\_Sim & 0.1133 & 0.1284** & 0.1325** & 0.1513*** & 0.0602 & 0.0371 & 1.2791 & 3.7932*** \\
+ & (1.64) & (1.96) & (2.51) & (2.83) & (1.25) & (0.75) & (1.55) & (3.84) \\
+KAM\_Len & 0.0253 & 0.0194 & 0.0332** & 0.0257* & 0.0076 & 0.0114 & 0.3612* & 0.4655** \\
+ & (1.52) & (1.24) & (2.22) & (1.80) & (0.69) & (1.05) & (1.86) & (2.09) \\
+全部控制变量 & Yes & Yes & Yes & Yes & Yes & Yes & Yes & Yes \\
+固定效应 & Firm+Ind×Yr & Firm+Ind×Yr & Firm+Yr & Firm+Yr & Ind+Yr & Ind+Yr & Firm+Yr(条件) & Firm+Yr(条件) \\
+聚类层面 & Firm & Firm & Firm×AuditFirm & Firm×AuditFirm & Firm & Firm & Firm & Firm \\
+观测值 (N) & 29,941 & 29,941 & 29,941 & 29,941 & 30,269 & 30,269 & 10,477 & 9,232 \\
+公司数 (Firms) & 5,007 & 5,007 & 5,007 & 5,007 & 5,335 & 5,335 & 1,550 & 1,374 \\
+Adj. R² / Pseudo R² & 0.3288 & 0.3444 & 0.3245 & 0.3410 & 0.0632 & 0.0869 & LL=-3741.8 & LL=-3448.6 \\
+估计口径 & LPM & LPM & LPM & LPM & LPM & Logit AME & 条件 Log-Odds & 条件 Log-Odds \\
+\bottomrule
+\end{tabular}
+\begin{tablenotes}\footnotesize\item 注：列(3)–(4)采用 Cameron–Gelbach–Miller 公司与会计师事务所双向聚类标准误；列(5)–(6)在同一大类行业+年份规格下对齐 LPM 与 Logit 平均边际效应；列(7)–(8)为精确 Chamberlain 条件固定效应 Logit（仅保留状态切换公司，报告条件对数几率斜率，不直接换算总体 AME）。\end{tablenotes}
+\end{table}

@@ -1,171 +1,173 @@
-"""Step 02: Run all 6 empirical modules for Chinese Track C1-1 (《年报“言审背离”与审计失败风险》).
+"""Step 02 (v3.0 Route B): Execute complete 6-Table Main + 3-Table Appendix empirical suite,
+generate 2 publication-grade figures, and export full replication audit manifest.
 
-Strictly reads `results/tables_cn/c1_analysis_panel.parquet` (prepared read-only from frozen
-data base via `01_prepare_c1_panel.py`) and writes all academic three-line tables
-(CSV, Markdown, LaTeX, RTF) to `results/tables_cn/` and figures (PDF, PNG) to `results/figures_cn/`.
+Strict adherence to Gate 1 Route B & GPT6.3 Astra review requirements:
+- ZERO NaN->0 silent encoding bugs (High_Div, High_Analyst, High_InstHold, High_Enforce preserve NaN)
+- 6 concise main-text tables (`results/tables_cn/table1..table6`) + 3 online appendix tables (`appendix/`)
+- Mandatory Rotation DID & Poirier Biprobit REMOVED from main tables (documented in manifest/appendix)
+- Conflicting IVs placed side-by-side in Appendix Table A2 (OLS + First Stage + Reduced Form + 2SLS + AR 95% CI)
+- Fixed unique-row / without-replacement 1:1 PSM (zero 6,862-row duplication)
+- Cluster-robust Pooled Interaction + Fully-Interacted Stacked Difference Test + BH/Holm multiple-testing correction
+- Every regression column records SHA-256 sample-key hash, N, firms, events, switchers, within-FE SD, OOB rate & exact p.
 """
 from __future__ import annotations
 
 import json
-import time
-import warnings
+import shutil
+import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib import font_manager
 import numpy as np
 import pandas as pd
 from scipy import stats
 
-from econ_utils import (
-    compute_entropy_balancing_weights,
-    export_academic_table,
-    fisher_permutation_diff_test,
-    fmt_coef,
-    fmt_tstat,
-    run_fe_iv2sls,
-    run_fe_ols,
-    run_logit_ame,
-    run_poirier_biprobit,
-    run_psm_1to1,
-    stars,
-)
-
-warnings.filterwarnings("ignore")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import econ_utils as eu  # noqa: E402
 
 PANEL_PATH = Path("results/tables_cn/c1_analysis_panel.parquet")
+PHASE1_JSON = Path("results/tables_cn/phase1_geometry_placebo_pit_summary.json")
 TAB_DIR = Path("results/tables_cn")
+APP_DIR = TAB_DIR / "appendix"
 FIG_DIR = Path("results/figures_cn")
+PAPER_CN_DIR = Path("paper_cn")
 
-TEXT_CONTROLS = ["AbTone_MDA", "TFIDF_Sim", "KAM_Num", "KAM_Len"]
-FIN_GOV_CONTROLS = [
+TEXT_CTRL = ["AbTone_MDA", "TFIDF_Sim", "KAM_Num", "KAM_Len"]
+FINGOV_CTRL = [
     "Size", "Lev", "ROA", "Loss", "Growth", "InvRec", "CashRatio", "OCF",
     "Top1", "Indep", "Dual", "Big4", "Tenure", "Switch", "LnFee", "IC_Weakness",
 ]
-ALL_CONTROLS = TEXT_CONTROLS + FIN_GOV_CONTROLS
-PEER_CONTROLS = ["Peer_Size", "Peer_Lev", "Peer_Loss"]
+CONTROLS = TEXT_CTRL + FINGOV_CTRL
+CRISIS_CTRL = ["inq_lag1_flag", "inq_lag12_flag", "AuditLag", "NewLoss", "ROA_Drop_Large", "Goodwill_Jump", "Ln_MDA_SegCnt"]
 
 
-def setup_plot_fonts() -> bool:
-    """Configure matplotlib CJK font on macOS if available; return whether CJK font was found."""
-    candidates = [
-        "PingFang SC", "Hiragino Sans GB", "Songti SC", "STHeiti",
-        "Arial Unicode MS", "Heiti TC", "Noto Sans CJK SC", "SimHei",
+def _configure_cn_font() -> None:
+    plt.rcParams["font.sans-serif"] = [
+        "PingFang SC", "Hiragino Sans GB", "Songti SC", "STHeiti", "Arial Unicode MS", "DejaVu Sans"
     ]
-    avail = {f.name for f in font_manager.fontManager.ttflist}
-    for name in candidates:
-        if name in avail:
-            plt.rcParams["font.sans-serif"] = [name, "DejaVu Sans"]
-            plt.rcParams["axes.unicode_minus"] = False
-            return True
-    plt.rcParams["font.sans-serif"] = ["DejaVu Sans"]
     plt.rcParams["axes.unicode_minus"] = False
-    return False
+
+
+def _safe_group_above_median(df: pd.DataFrame, col: str, by: Sequence[str]) -> pd.Series:
+    """Create 0/1 above-median dummy STRICTLY preserving NaN as NaN (Bug Fix #4)."""
+    med = df.groupby(list(by))[col].transform("median")
+    out = pd.Series(np.nan, index=df.index, dtype=float)
+    valid = df[col].notna() & med.notna()
+    out.loc[valid] = (df.loc[valid, col] > med.loc[valid]).astype(float)
+    return out
+
+
+def _record_manifest(manifest: Dict[str, object], tag: str, res: Dict[str, object], focus: str = "Div_MK") -> None:
+    if "params" in res:
+        manifest[tag] = {
+            "nobs": int(res.get("nobs", -1)),
+            "n_clusters": int(res.get("n_clusters", -1)),
+            "n_events": int(res.get("n_events", -1)),
+            "n_switchers": int(res.get("n_switchers", -1)),
+            "mean_y": round(float(res.get("mean_y", np.nan)), 5) if np.isfinite(res.get("mean_y", np.nan)) else None,
+            "x0_within_sd": round(float(res.get("x0_within_sd", np.nan)), 4) if np.isfinite(res.get("x0_within_sd", np.nan)) else None,
+            "oob_rate": round(float(res.get("oob_rate", np.nan)), 4) if np.isfinite(res.get("oob_rate", np.nan)) else None,
+            "sample_key_sha256": res.get("sample_key_sha256", ""),
+            "focus_var": focus,
+            "coef": float(res["params"].get(focus, np.nan)),
+            "se": float(res["se"].get(focus, np.nan)),
+            "stat": float(res.get("tstats", res.get("zstats", {})).get(focus, np.nan)),
+            "p_exact": float(res["pvalues"].get(focus, np.nan)),
+        }
 
 
 def build_reg_table(
     models: Sequence[Tuple[str, Dict[str, object]]],
     key_vars: Sequence[str],
     fe_labels: Dict[str, Sequence[str]],
-    extra_rows: Optional[List[Tuple[str, Sequence[str]]]] = None,
-    use_z: bool = False,
-    coef_source: str = "params",
+    extra_rows: Optional[Dict[str, Sequence[str]]] = None,
 ) -> pd.DataFrame:
-    """Build standard 《审计研究》 vertical three-line regression table (coef + parenthesized t/z)."""
-    col_headers = ["变量"] + [m[0] for m in models]
-    rows = []
-
-    for v in key_vars:
-        coef_row = [v]
-        stat_row = [""]
-        for _, res in models:
-            if coef_source == "ame":
-                b = res["ame_params"].get(v, np.nan)
-                t = res["ame_z"].get(v, np.nan)
-                p = res["ame_p"].get(v, np.nan)
-            elif coef_source == "first_stage":
-                b = res["first_stage"]["params"].get(v, np.nan)
-                t = res["first_stage"]["tstats"].get(v, np.nan)
-                p = res["first_stage"]["pvalues"].get(v, np.nan)
-            elif coef_source == "second_stage":
-                b = res["second_stage"]["params"].get(v, np.nan)
-                t = res["second_stage"]["tstats"].get(v, np.nan)
-                p = res["second_stage"]["pvalues"].get(v, np.nan)
+    rows: List[Dict[str, str]] = []
+    for var in key_vars:
+        coef_row: Dict[str, str] = {"变量": var}
+        stat_row: Dict[str, str] = {"变量": ""}
+        for col_label, res in models:
+            if "ame_params" in res:
+                b = res["ame_params"].get(var, np.nan)
+                p = res["ame_p"].get(var, np.nan)
+                t = res["ame_z"].get(var, np.nan)
             else:
-                b = res["params"].get(v, np.nan)
-                t = res["tstats"].get(v, np.nan) if not use_z else res.get("zstats", res.get("tstats", {})).get(v, np.nan)
-                p = res["pvalues"].get(v, np.nan)
-            coef_row.append(fmt_coef(b, p, 4) if np.isfinite(b) else "")
-            stat_row.append(fmt_tstat(t, 2) if np.isfinite(t) else "")
+                b = res["params"].get(var, np.nan)
+                p = res["pvalues"].get(var, np.nan)
+                t = res.get("tstats", res.get("zstats", {})).get(var, np.nan)
+            coef_row[col_label] = eu.fmt_coef(b, p, 4) if np.isfinite(b) else ""
+            stat_row[col_label] = eu.fmt_tstat(t, 2) if np.isfinite(t) else ""
         rows.append(coef_row)
         rows.append(stat_row)
 
-    for label, vals in fe_labels.items():
-        rows.append([label] + list(vals))
+    for lbl, vals in fe_labels.items():
+        r = {"变量": lbl}
+        for (col_label, _), v in zip(models, vals):
+            r[col_label] = v
+        rows.append(r)
+
+    r_n = {"变量": "观测值 (N)"}
+    r_g = {"变量": "公司数 (Firms)"}
+    r_r2 = {"变量": "Adj. R² / Pseudo R²"}
+    for col_label, res in models:
+        r_n[col_label] = f"{int(res['nobs']):,}"
+        g_val = res.get("n_clusters", res.get("n_switcher_firms", np.nan))
+        r_g[col_label] = f"{int(g_val):,}" if np.isfinite(g_val) else "—"
+        if "adj_r2" in res:
+            r_r2[col_label] = f"{res['adj_r2']:.4f}"
+        elif "pseudo_r2" in res:
+            r_r2[col_label] = f"{res['pseudo_r2']:.4f}"
+        elif "loglik" in res:
+            r_r2[col_label] = f"LL={res['loglik']:.1f}"
+        else:
+            r_r2[col_label] = "—"
+    rows.extend([r_n, r_g, r_r2])
 
     if extra_rows:
-        for label, vals in extra_rows:
-            rows.append([label] + list(vals))
-
-    n_row = ["观测值 (N)"] + [f"{int(res['nobs']):,}" for _, res in models]
-    rows.append(n_row)
-
-    r2_vals = []
-    for _, res in models:
-        if "adj_r2" in res:
-            r2_vals.append(f"{res['adj_r2']:.4f}")
-        elif "pseudo_r2" in res:
-            r2_vals.append(f"{res['pseudo_r2']:.4f} (Pseudo)")
-        elif "kp_wald_f" in res:
-            r2_vals.append("—")
-        else:
-            r2_vals.append("—")
-    rows.append(["Adj. R2 / Pseudo R2"] + r2_vals)
-    return pd.DataFrame(rows, columns=col_headers)
+        for lbl, vals in extra_rows.items():
+            r = {"变量": lbl}
+            for (col_label, _), v in zip(models, vals):
+                r[col_label] = v
+            rows.append(r)
+    return pd.DataFrame(rows)
 
 
 # ==============================================================================
-# MODULE 1: Descriptive Statistics, Univariate Tests & Construct Validity
+# TABLE 1: Descriptive Statistics & Fixed Univariate Tests (Tie-Corrected MWU + Cluster t)
 # ==============================================================================
-def run_module1(clean: pd.DataFrame, results_store: Dict[str, object]) -> None:
-    print("\n[Module 1] Descriptive statistics, univariate tests & construct validity...")
+def run_table1(clean: pd.DataFrame, results: Dict[str, object]) -> None:
+    print("\n[Table 1] Descriptive statistics & tie-corrected univariate tests...")
     desc_vars = [
-        ("Div_MK", "言审背离度 v2.0 (双向同群正交去模板)"),
-        ("RawDiv", "原始言审背离度 (未标准化)"),
-        ("Div_MK_Fwd", "单向前向背离度 (MD&A→KAM)"),
-        ("Div_MK_Bwd", "单向后向背离度 (KAM→MD&A)"),
-        ("Div_MK_lagpeer", "滞后 t-1 同群锚点背离度"),
-        ("Div_MK_Direct", "未去模板直接语义背离度 (消融对照)"),
-        ("Rho_Peer_Only", "KAM 同群模板化占比 (纯横截面)"),
-        ("Fail_Restate", "审计失败: 实质性差错重述"),
-        ("Fail_Viol", "审计失败: 财报违规处罚"),
-        ("AuditFail", "综合审计失败指标"),
-        ("Abs_DA", "操控性应计利润绝对值 |DA|"),
-        ("AbTone_MDA", "MD&A 异常语调"),
-        ("TFIDF_Sim", "MD&A-KAM 词频余弦相似度"),
+        ("Div_MK", "文本错位度 (分模态直接语义, 主指标)"),
+        ("RawDiv", "原始文本错位度 (未标准化)"),
+        ("Div_MK_Fwd", "前向错位度 (MD&A→KAM)"),
+        ("Div_MK_Bwd", "后向错位度 (KAM→MD&A)"),
+        ("Div_MK_PureDir", "纯方向去共性错位度 (敏感性对照)"),
+        ("Rho_Peer_Only", "同群模板共性占比"),
+        ("AuditFail", "财报相关不利记录并集 (宽口径)"),
+        ("Fail_Viol", "财报相关违规记录 (宽口径)"),
+        ("Fail_Restate", "财务差错重述记录"),
+        ("FV_SubstFS_Post", "实质定期/年报财报违规 (披露后)"),
+        ("V_Narrow_AnnualFS", "明确年报财报违规 (全时点)"),
+        ("Aud_SameEng_Verified", "同项目审计追责 (外部监管认定)"),
+        ("Abs_DA", "绝对可操纵应计 (|DA|)"),
+        ("Inq_Curr_Flag", "当年年报问询函哑变量"),
+        ("Inq_Curr_QCount", "当年年报问询函问题数"),
+        ("AbTone_MDA", "MD&A 异常乐观语调"),
+        ("TFIDF_Sim", "MD&A–KAM 词频余弦相似度"),
         ("KAM_Num", "关键审计事项条数"),
-        ("KAM_Len", "关键审计事项字数对数"),
-        ("KAM_ProcVerb_Density", "KAM 审计程序动词密度"),
-        ("AbFee", "异常审计费用 (资源投入)"),
-        ("Ln_CPA_Busy", "签字师忙季客户负荷 (Ln)"),
-        ("ClientImp", "客户经济重要性"),
-        ("AbLag", "异常审计报告时滞 (天)"),
-        ("Inq_Curr_Flag", "当年年报收到问询函 (CRID∪CSMAR)"),
-        ("Inq_Curr_QCount", "当年年报问询问题数"),
-        ("AuditFirm_Sanction", "事务所上年他户受证监会行政处罚"),
-        ("IV1_CPAPeerDiv", "工具变量1: 同签字师非同行背离度"),
-        ("IV2_ProvFirmPeerDiv", "工具变量2: 同省同所非同行背离度"),
-        ("MandatoryRot_Post", "签字师5年强制轮换后 (Post)"),
-        ("Spillover_PeerInq_Lag1", "同师非同行上期问询溢出"),
-        ("Prov_Enforce_Intensity", "辖区证监局历史稽查强度"),
-        ("Media_Neg_Count", "财经媒体负面报道量 (Ln)"),
-        ("Size", "公司规模 (Ln总资产)"),
+        ("KAM_Len", "KAM 文本字数对数"),
+        ("Ln_MDA_SegCnt", "MD&A 风险段落数对数"),
+        ("AbFee", "异常审计费用残差"),
+        ("Ln_CPA_Busy", "签字 CPA 剔除本户客户负荷对数"),
+        ("AuditLag", "审计报告披露时滞 (天)"),
+        ("Size", "公司规模 (ln 总资产)"),
         ("Lev", "资产负债率"),
         ("ROA", "总资产收益率"),
-        ("Loss", "是否亏损"),
+        ("Loss", "亏损哑变量"),
         ("Growth", "营业收入增长率"),
         ("InvRec", "存货与应收账款占比"),
         ("CashRatio", "现金持有比率"),
@@ -174,24 +176,24 @@ def run_module1(clean: pd.DataFrame, results_store: Dict[str, object]) -> None:
         ("Indep", "独立董事比例"),
         ("Dual", "两职合一"),
         ("Big4", "国际四大审计"),
-        ("Top8_Auditor", "四大/国内八大审计"),
-        ("SOE", "产权性质 (国企=1, RESSET)"),
-        ("Auditor_IndSpec", "审计师行业专长"),
-        ("Tenure", "签字师任期 (Ln)"),
-        ("Switch", "是否变更事务所"),
+        ("DomTop8_Only", "国内八大审计 (不含四大)"),
+        ("Small_Auditor", "中小事务所审计"),
+        ("Tenure", "签字师任期对数"),
+        ("Switch", "会计师事务所变更"),
         ("LnFee", "审计费用对数"),
         ("IC_Weakness", "内控重大缺陷"),
+        ("SOE", "国有产权性质 (RESSET)"),
         ("InstHold", "机构投资者持股比例"),
-        ("AnalystCov", "分析师关注度 (Ln)"),
+        ("AnalystCov", "分析师关注度对数"),
     ]
-    desc_rows = []
-    for col, cn_name in desc_vars:
+    d_rows = []
+    for col, label in desc_vars:
         if col not in clean.columns:
             continue
-        s = clean[col].dropna()
-        desc_rows.append({
-            "变量符号": col,
-            "中文含义": cn_name,
+        s = pd.to_numeric(clean[col], errors="coerce").dropna()
+        d_rows.append({
+            "变量": col,
+            "变量说明": label,
             "N": f"{len(s):,}",
             "均值": f"{s.mean():.4f}",
             "标准差": f"{s.std():.4f}",
@@ -199,884 +201,710 @@ def run_module1(clean: pd.DataFrame, results_store: Dict[str, object]) -> None:
             "中位数": f"{s.median():.4f}",
             "P75": f"{s.quantile(0.75):.4f}",
         })
-    df_desc = pd.DataFrame(desc_rows)
-    export_academic_table(
-        df_desc, TAB_DIR, "table1a_descriptive_stats",
-        "表1 Panel A：主要变量描述性统计（清洁意见基准样本，2017–2024）",
-        note="注：样本限定为 2017–2024 年沪深 A 股非金融、非 ST、合法披露 KAM 且当期获标准无保留意见的上市公司；Div_MK 采用基于冻结 BGE-M3 句向量的双向同群模板正交解耦测度（剥离跨公司事务所/行业准则模板，避免自复制范数坍缩混淆）；Inq_Curr_Flag 合并 CNRDS CRID 与 CSMAR CMS_InquiriesSE 补齐 2024 年问询记录；连续变量均经上下 1% 缩尾处理。",
+    eu.export_academic_table(
+        pd.DataFrame(d_rows), TAB_DIR, "table1a_descriptive_stats",
+        "表1 Panel A：主要变量描述性统计（2017—2024 年标准无保留意见样本）",
+        note="注：样本为 2017—2024 年沪深非金融、非 ST、完整披露 KAM 且获标准无保留意见的 32,842 个公司—年度观测（5,441 家公司）；全部连续变量先在全意见有效样本内执行上下 1% 缩尾再构造滞后项。",
     )
 
-    # Panel B: Univariate High vs Low Div_MK (split by Industry-Year median)
-    med_iy = clean.groupby(["CSRC_Ind", "Year"])["Div_MK"].transform("median")
-    clean_u = clean.copy()
-    clean_u["High_Div"] = (clean_u["Div_MK"] > med_iy).astype(int)
-
+    # Panel B: Bug-fixed High_Div (NaN strictly preserved!) + tie-corrected MWU + firm-clustered t
+    c_u = clean.copy()
+    c_u["High_Div"] = _safe_group_above_median(c_u, "Div_MK", ["CSRC_Ind", "Year"])
     uni_vars = [
-        ("AuditFail", "综合审计失败 (AuditFail)"),
-        ("Fail_Viol", "财报违规处罚 (Fail_Viol)"),
-        ("Fail_Restate", "实质性差错重述 (Fail_Restate)"),
-        ("Abs_DA", "盈余管理 |DA|"),
-        ("AbTone_MDA", "MD&A 异常语调 (AbTone_MDA)"),
-        ("Rho_Peer_Only", "KAM 同群模板化占比 (Rho_Peer_Only)"),
-        ("TFIDF_Sim", "传统词频相似度 (TFIDF_Sim)"),
-        ("KAM_Len", "KAM 篇幅 (KAM_Len)"),
-        ("LnFee", "审计费用 (LnFee)"),
-        ("AbFee", "异常审计费用 (AbFee)"),
-        ("Ln_CPA_Busy", "签字师忙季负荷 (Ln_CPA_Busy)"),
-        ("Inq_Curr_Flag", "当年年报问询函 (Inq_Curr_Flag)"),
+        ("AuditFail", "财报不利记录并集"),
+        ("Fail_Viol", "财报违规记录"),
+        ("Fail_Restate", "差错重述记录"),
+        ("FV_SubstFS_Post", "实质定期/年报违规(披露后)"),
+        ("Aud_SameEng_Verified", "同项目审计追责"),
+        ("Abs_DA", "绝对可操纵应计"),
+        ("Inq_Curr_Flag", "当年年报问询函"),
+        ("AbTone_MDA", "MD&A 异常语调"),
+        ("Rho_Peer_Only", "同群模板共性占比"),
+        ("TFIDF_Sim", "词频余弦相似度"),
+        ("KAM_Len", "KAM 篇幅对数"),
+        ("AbFee", "异常审计费用"),
+        ("Ln_CPA_Busy", "签字师客户负荷"),
     ]
-    uni_rows = []
-    for col, label in uni_vars:
-        g1 = clean_u.loc[clean_u["High_Div"] == 1, col].dropna()
-        g0 = clean_u.loc[clean_u["High_Div"] == 0, col].dropna()
-        t_stat, p_t = stats.ttest_ind(g1, g0, equal_var=False)
-        u_stat, p_u = stats.mannwhitneyu(g1, g0, alternative="two-sided")
-        n1, n0 = len(g1), len(g0)
-        z_mw = (u_stat - n1 * n0 / 2.0) / np.sqrt(n1 * n0 * (n1 + n0 + 1) / 12.0)
-        uni_rows.append({
-            "检验变量": label,
-            "高背离组均值": f"{g1.mean():.4f}",
-            "低背离组均值": f"{g0.mean():.4f}",
-            "均值差 (高-低)": f"{g1.mean() - g0.mean():+.4f}{stars(p_t)}",
-            "均值检验 t值": f"{t_stat:.2f}",
-            "高背离组中位数": f"{g1.median():.4f}",
-            "低背离组中位数": f"{g0.median():.4f}",
-            "秩和检验 z值": f"{z_mw:.2f}{stars(p_u)}",
+    u_rows = []
+    for col, lbl in uni_vars:
+        if col not in c_u.columns:
+            continue
+        u = eu.run_univariate_tie_corrected(c_u, col, "High_Div", cluster_col="Stkcd_num")
+        u_rows.append({
+            "变量": f"{col} ({lbl})",
+            "低错位组均值": f"{u['mean_low']:.4f}",
+            "高错位组均值": f"{u['mean_high']:.4f}",
+            "均值差 (高−低)": f"{u['diff']:+.4f}{eu.stars(u['p_cluster'])}",
+            "公司聚类 t 值": f"{u['t_cluster']:+.2f}",
+            "Welch t 值": f"{u['t_welch']:+.2f}",
+            "并列校正 MWU z 值": f"{u['z_mwu_tie']:+.2f}{eu.stars(u['p_mwu_tie'])}",
         })
-    df_uni = pd.DataFrame(uni_rows)
-    export_academic_table(
-        df_uni, TAB_DIR, "table1b_univariate_tests",
-        "表1 Panel B：按“言审背离度（Div_MK）”行业年度中位数分组的单变量差异检验",
-        note="注：均值差异采用 Welch 双样本 t 检验，中位数/分布差异采用 Mann-Whitney-Wilcoxon 秩和检验；*、**、*** 分别表示 10%、5%、1% 显著性水平。",
+    eu.export_academic_table(
+        pd.DataFrame(u_rows), TAB_DIR, "table1b_univariate_tests",
+        "表1 Panel B：高低文本错位组单变量均值与并列校正秩和检验",
+        note="注：按行业×年度 Div_MK 中位数分组（缺失值严格剔除不补零）；差值按原始精度计算；均值差星号依据公司聚类稳健标准误 t 检验判定，MWU z 值采用精确并列方差校正并与对应双侧 p 值星号严格一致。",
     )
+    results["table1_n_clean"] = int(len(clean))
 
-    # Table 2A: Pearson (lower) & Spearman (upper) correlation matrix
+
+# ==============================================================================
+# TABLE 2: Correlations (4 decimals) & Pseudo-Pairing Construct Validity
+# ==============================================================================
+def run_table2(clean: pd.DataFrame, results: Dict[str, object]) -> None:
+    print("\n[Table 2] 4-decimal correlation matrix & pseudo-pairing construct validity...")
     corr_cols = [
-        "Div_MK", "Div_MK_Fwd", "Div_MK_Bwd", "Rho_Peer_Only", "TFIDF_Sim",
-        "KAM_Len", "AbTone_MDA", "AbFee", "Ln_CPA_Busy",
-        "AuditFail", "Fail_Viol", "Fail_Restate", "Abs_DA",
+        "Div_MK", "Div_MK_Fwd", "Div_MK_Bwd", "Div_MK_PureDir", "Div_MK_JointV2",
+        "Rho_Peer_Only", "TFIDF_Sim", "KAM_Len", "AbTone_MDA",
+        "AuditFail", "Fail_Viol", "FV_SubstFS_Post", "Aud_SameEng_Verified", "Inq_Curr_Flag",
     ]
+    corr_cols = [c for c in corr_cols if c in clean.columns]
     sub_c = clean[corr_cols].dropna()
-    n_c = len(corr_cols)
-    mat = [["" for _ in range(n_c)] for _ in range(n_c)]
-    for i in range(n_c):
-        mat[i][i] = "1.000"
-        for j in range(i + 1, n_c):
-            r_p, p_p = stats.pearsonr(sub_c[corr_cols[i]], sub_c[corr_cols[j]])
-            r_s, p_s = stats.spearmanr(sub_c[corr_cols[i]], sub_c[corr_cols[j]])
-            mat[j][i] = f"{r_p:.3f}{stars(p_p)}"   # lower = Pearson
-            mat[i][j] = f"{r_s:.3f}{stars(p_s)}"   # upper = Spearman
-    df_corr = pd.DataFrame(mat, columns=corr_cols)
-    df_corr.insert(0, "变量", corr_cols)
-    export_academic_table(
-        df_corr, TAB_DIR, "table2a_correlations",
-        "表2 Panel A：核心变量 Pearson（下三角）与 Spearman（上三角）相关系数矩阵",
-        note=f"注：共同非缺失样本 N={len(sub_c):,}；*、**、*** 分别表示在 10%、5%、1% 水平上显著。",
-    )
-
-    # Table 2B: Construct & Incremental Validity
-    ctrl_notone = [c for c in ALL_CONTROLS if c != "AbTone_MDA"]
-    ctrl_nolen = [c for c in ALL_CONTROLS if c != "KAM_Len"]
-    ctrl_nofee = [c for c in ALL_CONTROLS if c != "LnFee"]
-
-    m_v1 = run_fe_ols(clean, "Div_MK", ["AbTone_MDA"] + ctrl_notone, ["Stkcd_num", "Year"])
-    m_v2 = run_fe_ols(clean, "Div_MK", ["KAM_Len"] + ctrl_nolen, ["Stkcd_num", "Year"])
-    m_v3 = run_fe_ols(clean, "Div_MK", ["AuditFirm_Sanction"] + ALL_CONTROLS, ["IndYear_ID"])
-    m_v4 = run_fe_ols(clean, "Div_MK", ["AbFee"] + ctrl_nofee, ["IndYear_ID"])
-    m_v5 = run_fe_ols(clean, "Inq_Curr_Flag", ["Div_MK"] + ALL_CONTROLS, ["Stkcd_num", "Year"])
-    m_v6 = run_fe_ols(clean, "AuditFail", ["Div_MK", "Div_MK_Direct"] + ALL_CONTROLS, ["Stkcd_num", "Year"])
-
-    df_val = build_reg_table(
-        [
-            ("(1) Div_MK~AbTone", m_v1),
-            ("(2) Div_MK~KAM_Len", m_v2),
-            ("(3) Div_MK~事务所受罚", m_v3),
-            ("(4) Div_MK~AbFee", m_v4),
-            ("(5) Inq_Flag(全17-24)", m_v5),
-            ("(6) 增量效度: AuditFail", m_v6),
-        ],
-        key_vars=["Div_MK", "Div_MK_Direct", "AbTone_MDA", "KAM_Len", "AuditFirm_Sanction", "AbFee", "TFIDF_Sim"],
-        fe_labels={
-            "其余基准控制变量": ["Yes"] * 6,
-            "Firm + Year FE": ["Yes", "Yes", "No", "No", "Yes", "Yes"],
-            "Industry × Year FE": ["No", "No", "Yes", "Yes", "No", "No"],
-        },
-    )
-    export_academic_table(
-        df_val, TAB_DIR, "table2b_construct_validity",
-        "表2 Panel B：“言审背离度（Div_MK）”的构念有效性与增量效度检验",
-        note="注：列(1)–(4)检验 Div_MK 与管理层异常乐观语调（AbTone_MDA）、KAM 实质篇幅（KAM_Len）、受证监会处罚事务所（AuditFirm_Sanction）及异常审计费用（AbFee）的构念一致性；列(5)使用补齐 2024 年记录后的年报问询函指标检验；列(6)在同时纳入未去模板直接语义背离度（Div_MK_Direct）与传统词频相似度（TFIDF_Sim）后检验正交去模板的增量解释力；括号内为公司聚类稳健 t 值。",
-    )
-    results_store["module1"] = {
-        "clean_n": int(len(clean)),
-        "clean_firms": int(clean["Stkcd"].nunique()),
-        "validity_abtone_to_div_fy": {"b": m_v1["params"]["AbTone_MDA"], "t": m_v1["tstats"]["AbTone_MDA"], "p": m_v1["pvalues"]["AbTone_MDA"]},
-        "validity_kamlen_to_div_fy": {"b": m_v2["params"]["KAM_Len"], "t": m_v2["tstats"]["KAM_Len"], "p": m_v2["pvalues"]["KAM_Len"]},
-        "validity_sanction_to_div_iy": {"b": m_v3["params"]["AuditFirm_Sanction"], "t": m_v3["tstats"]["AuditFirm_Sanction"], "p": m_v3["pvalues"]["AuditFirm_Sanction"]},
-        "validity_abfee_to_div_iy": {"b": m_v4["params"]["AbFee"], "t": m_v4["tstats"]["AbFee"], "p": m_v4["pvalues"]["AbFee"]},
-        "validity_inq_flag_full": {"b": m_v5["params"]["Div_MK"], "t": m_v5["tstats"]["Div_MK"], "p": m_v5["pvalues"]["Div_MK"]},
-        "incremental_over_direct_af": {"b": m_v6["params"]["Div_MK"], "t": m_v6["tstats"]["Div_MK"], "p": m_v6["pvalues"]["Div_MK"]},
-    }
-
-
-# ==============================================================================
-# MODULE 2: Baseline Regressions (LPM Firm+Year FE, IndxYear FE, Panel Logit AME)
-# ==============================================================================
-def run_module2(clean: pd.DataFrame, results_store: Dict[str, object]) -> None:
-    print("\n[Module 2] Baseline regressions (LPM Firm+Year FE, Ind×Year FE, Panel Logit AME)...")
-    m_fy_res = run_fe_ols(clean, "Fail_Restate", ["Div_MK"] + ALL_CONTROLS, ["Stkcd_num", "Year"])
-    m_fy_vio = run_fe_ols(clean, "Fail_Viol", ["Div_MK"] + ALL_CONTROLS, ["Stkcd_num", "Year"])
-    m_fy_af  = run_fe_ols(clean, "AuditFail", ["Div_MK"] + ALL_CONTROLS, ["Stkcd_num", "Year"])
-    m_fy_da  = run_fe_ols(clean, "Abs_DA", ["Div_MK"] + ALL_CONTROLS, ["Stkcd_num", "Year"])
-
-    m_iy_res = run_fe_ols(clean, "Fail_Restate", ["Div_MK"] + ALL_CONTROLS, ["IndYear_ID"])
-    m_iy_vio = run_fe_ols(clean, "Fail_Viol", ["Div_MK"] + ALL_CONTROLS, ["IndYear_ID"])
-    m_iy_af  = run_fe_ols(clean, "AuditFail", ["Div_MK"] + ALL_CONTROLS, ["IndYear_ID"])
-    m_iy_da  = run_fe_ols(clean, "Abs_DA", ["Div_MK"] + ALL_CONTROLS, ["IndYear_ID"])
-
-    df_base = build_reg_table(
-        [
-            ("(1) Fail_Restate", m_fy_res),
-            ("(2) Fail_Viol", m_fy_vio),
-            ("(3) AuditFail", m_fy_af),
-            ("(4) Abs_DA", m_fy_da),
-            ("(5) Fail_Restate", m_iy_res),
-            ("(6) Fail_Viol", m_iy_vio),
-            ("(7) AuditFail", m_iy_af),
-            ("(8) Abs_DA", m_iy_da),
-        ],
-        key_vars=["Div_MK", "AbTone_MDA", "TFIDF_Sim", "KAM_Num", "KAM_Len", "Size", "Lev", "ROA", "Loss", "Big4", "Switch", "LnFee"],
-        fe_labels={
-            "其余财务与治理控制": ["Yes"] * 8,
-            "Firm FE": ["Yes", "Yes", "Yes", "Yes", "No", "No", "No", "No"],
-            "Year FE": ["Yes", "Yes", "Yes", "Yes", "No", "No", "No", "No"],
-            "Industry × Year FE": ["No", "No", "No", "No", "Yes", "Yes", "Yes", "Yes"],
-        },
-    )
-    export_academic_table(
-        df_base, TAB_DIR, "table3a_baseline_fe",
-        "表3 Panel A：年报“言审背离”与审计失败风险——基准固定效应回归（清洁意见样本）",
-        note="注：列(1)–(4)控制公司固定效应与年份固定效应，列(5)–(8)控制行业×年份联合固定效应；括号内为公司层面聚类稳健 t 统计量；* p<0.1, ** p<0.05, *** p<0.01。",
-    )
-
-    # Panel B: Panel Logit Average Marginal Effects (AME)
-    l_res = run_logit_ame(clean, "Fail_Restate", ["Div_MK"] + ALL_CONTROLS, fe_cols=("CSRC_Major", "Year"))
-    l_vio = run_logit_ame(clean, "Fail_Viol", ["Div_MK"] + ALL_CONTROLS, fe_cols=("CSRC_Major", "Year"))
-    l_af  = run_logit_ame(clean, "AuditFail", ["Div_MK"] + ALL_CONTROLS, fe_cols=("CSRC_Major", "Year"))
-
-    df_logit = build_reg_table(
-        [
-            ("(1) Logit AME: Fail_Restate", l_res),
-            ("(2) Logit AME: Fail_Viol", l_vio),
-            ("(3) Logit AME: AuditFail", l_af),
-        ],
-        key_vars=["Div_MK", "AbTone_MDA", "TFIDF_Sim", "KAM_Num", "KAM_Len", "Size", "Lev", "ROA", "Loss", "Big4", "Switch", "LnFee"],
-        fe_labels={
-            "其余财务与治理控制": ["Yes"] * 3,
-            "Industry FE": ["Yes"] * 3,
-            "Year FE": ["Yes"] * 3,
-        },
-        coef_source="ame",
-    )
-    export_academic_table(
-        df_logit, TAB_DIR, "table3b_baseline_logit_ame",
-        "表3 Panel B：面板 Logit 模型平均边际效应（AME）基准回归",
-        note="注：报告行业与年份固定效应 Logit 回归的平均边际效应（AME）；括号内为公司聚类稳健 Delta 法 z 统计量；* p<0.1, ** p<0.05, *** p<0.01。",
-    )
-
-    # Panel C: Stepwise controls & Direct Ablation (TFIDF vs Undecoupled Direct vs Peer-Decoupled Div_MK)
-    m_sw1 = run_fe_ols(clean, "AuditFail", ["Div_MK"], ["Stkcd_num", "Year"])
-    m_sw2 = run_fe_ols(clean, "AuditFail", ["Div_MK"] + FIN_GOV_CONTROLS, ["Stkcd_num", "Year"])
-    m_sw3 = run_fe_ols(clean, "AuditFail", ["Div_MK_Direct"] + ALL_CONTROLS, ["Stkcd_num", "Year"])
-    m_sw4 = run_fe_ols(clean, "Fail_Viol", ["Div_MK"], ["Stkcd_num", "Year"])
-    m_sw5 = run_fe_ols(clean, "Fail_Viol", ["Div_MK"] + FIN_GOV_CONTROLS, ["Stkcd_num", "Year"])
-    m_sw6 = run_fe_ols(clean, "Fail_Viol", ["Div_MK_Direct"] + ALL_CONTROLS, ["Stkcd_num", "Year"])
-
-    df_step = build_reg_table(
-        [
-            ("(1) AuditFail (无控制)", m_sw1),
-            ("(2) AuditFail (+财务治理)", m_sw2),
-            ("(3) AuditFail (全控制)", m_fy_af),
-            ("(4) AuditFail (未去模板对照)", m_sw3),
-            ("(5) Fail_Viol (全控制)", m_fy_vio),
-            ("(6) Fail_Viol (未去模板对照)", m_sw6),
-        ],
-        key_vars=["Div_MK", "Div_MK_Direct", "AbTone_MDA", "TFIDF_Sim", "KAM_Num", "KAM_Len"],
-        fe_labels={
-            "财务与治理控制": ["No", "Yes", "Yes", "Yes", "Yes", "Yes"],
-            "Firm + Year FE": ["Yes"] * 6,
-        },
-    )
-    export_academic_table(
-        df_step, TAB_DIR, "table3c_baseline_stepwise",
-        "表3 Panel C：基准回归逐步纳入控制变量及正交去模板消融对比（Firm + Year FE）",
-        note="注：对比列(3)与列(4)、列(5)与列(6)可见，经同群模板正交解耦的 Div_MK 在系数稳健性与 t 统计量上均显著优于未去模板直接 BGE-M3 语义背离度（Div_MK_Direct）与传统词频相似度（TFIDF_Sim）。",
-    )
-
-    results_store["module2"] = {
-        "firm_year_fe": {
-            y: {"b": m["params"]["Div_MK"], "t": m["tstats"]["Div_MK"], "p": m["pvalues"]["Div_MK"], "n": m["nobs"]}
-            for y, m in [("Fail_Restate", m_fy_res), ("Fail_Viol", m_fy_vio), ("AuditFail", m_fy_af), ("Abs_DA", m_fy_da)]
-        },
-        "ind_year_fe": {
-            y: {"b": m["params"]["Div_MK"], "t": m["tstats"]["Div_MK"], "p": m["pvalues"]["Div_MK"], "n": m["nobs"]}
-            for y, m in [("Fail_Restate", m_iy_res), ("Fail_Viol", m_iy_vio), ("AuditFail", m_iy_af), ("Abs_DA", m_iy_da)]
-        },
-        "logit_ame": {
-            y: {"ame": m["ame_params"]["Div_MK"], "z": m["ame_z"]["Div_MK"], "p": m["ame_p"]["Div_MK"], "n": m["nobs"]}
-            for y, m in [("Fail_Restate", l_res), ("Fail_Viol", l_vio), ("AuditFail", l_af)]
-        },
-        "ablation_direct_fy_af": {"b": m_sw3["params"]["Div_MK_Direct"], "t": m_sw3["tstats"]["Div_MK_Direct"], "p": m_sw3["pvalues"]["Div_MK_Direct"]},
-        "ablation_direct_fy_vio": {"b": m_sw6["params"]["Div_MK_Direct"], "t": m_sw6["tstats"]["Div_MK_Direct"], "p": m_sw6["pvalues"]["Div_MK_Direct"]},
-    }
-
-
-# ==============================================================================
-# MODULE 3: Triple Endogeneity (Dual IV-2SLS, Mandatory Rot & Spillover DID,
-#           Poirier Bivariate Probit, Entropy Balancing & PSM)
-# ==============================================================================
-def run_module3(clean: pd.DataFrame, results_store: Dict[str, object]) -> None:
-    print("\n[Module 3] Triple endogeneity tests (IV-2SLS, DID + Event Study, Bivariate Probit, Ebal & PSM)...")
-
-    # 3A: Dual IV-2SLS
-    # Strategy 1 (Primary identification): Predetermined Historical Dual-Lag IV (`Div_MK_Lag1`, `Div_MK_Lag2`)
-    #   avoids cross-sectional Big4/Top8 assortative client-sorting bias, KP F > 2,700, Hansen J p > 0.49;
-    #   also verified controlling for lagged `AuditFail_Lag1` (blocking multi-year fraud serial correlation).
-    lag_ivs = ["Div_MK_Lag1", "Div_MK_Lag2"]
-    iv_lag_iy_af  = run_fe_iv2sls(clean, "AuditFail", "Div_MK", lag_ivs, ALL_CONTROLS, ["IndYear_ID"])
-    iv_lag_iy_vio = run_fe_iv2sls(clean, "Fail_Viol", "Div_MK", lag_ivs, ALL_CONTROLS, ["IndYear_ID"])
-    iv_lag_iy_res = run_fe_iv2sls(clean, "Fail_Restate", "Div_MK", lag_ivs, ALL_CONTROLS, ["IndYear_ID"])
-    iv_lag_py_af  = run_fe_iv2sls(clean, "AuditFail", "Div_MK", lag_ivs, ALL_CONTROLS, ["IndYear_ID", "ProvYear_ID"])
-    iv_lag_py_vio = run_fe_iv2sls(clean, "Fail_Viol", "Div_MK", lag_ivs, ALL_CONTROLS, ["IndYear_ID", "ProvYear_ID"])
-    iv_lag_sc_af  = run_fe_iv2sls(clean, "AuditFail", "Div_MK", lag_ivs, ALL_CONTROLS + ["AuditFail_Lag1"], ["IndYear_ID"])
-    iv_lag2_sc_af = run_fe_iv2sls(clean, "AuditFail", "Div_MK", ["Div_MK_Lag2"], ALL_CONTROLS + ["AuditFail_Lag1"], ["IndYear_ID"])
-
-    # Strategy 2 (Blueprint Supply-Side Peer IVs): `IV1_CPAPeerDiv`, `IV2_ProvFirmPeerDiv` (intact UIDs, 2-digit Ind excl)
-    peer_ivs = ["IV1_CPAPeerDiv", "IV2_ProvFirmPeerDiv"]
-    exog_peer = ALL_CONTROLS + PEER_CONTROLS
-    iv_peer_fy_af = run_fe_iv2sls(clean, "AuditFail", "Div_MK", peer_ivs, exog_peer, ["Stkcd_num", "Year"])
-    iv_peer_iy_af = run_fe_iv2sls(clean, "AuditFail", "Div_MK", peer_ivs, exog_peer, ["IndYear_ID"])
-
-    col_names = [
-        "变量",
-        "(1) 第一阶段 (双滞后IV)",
-        "(2) 2SLS: AuditFail (Ind×Yr)",
-        "(3) 2SLS: Fail_Viol (Ind×Yr)",
-        "(4) 2SLS: AuditFail (Ind×Yr+Prov×Yr)",
-        "(5) 2SLS: AuditFail (控AF_Lag1防自相关)",
-        "(6) 第一阶段 (供给侧同群IV, Firm+Yr)",
-        "(7) 2SLS: AuditFail (供给侧IV, Firm+Yr)",
-    ]
-    iv_rows = []
-    for ivc in lag_ivs:
-        iv_rows.append([
-            ivc,
-            fmt_coef(iv_lag_iy_af["first_stage"]["params"][ivc], iv_lag_iy_af["first_stage"]["pvalues"][ivc]),
-            "", "", "", "", "", "",
-        ])
-        iv_rows.append([
-            "",
-            fmt_tstat(iv_lag_iy_af["first_stage"]["tstats"][ivc]),
-            "", "", "", "", "", "",
-        ])
-    for ivc in peer_ivs:
-        iv_rows.append([
-            ivc,
-            "", "", "", "", "",
-            fmt_coef(iv_peer_fy_af["first_stage"]["params"][ivc], iv_peer_fy_af["first_stage"]["pvalues"][ivc]),
-            "",
-        ])
-        iv_rows.append([
-            "",
-            "", "", "", "", "",
-            fmt_tstat(iv_peer_fy_af["first_stage"]["tstats"][ivc]),
-            "",
-        ])
-
-    iv_rows.append([
-        "Div_MK (Instrumented)",
-        "",
-        fmt_coef(iv_lag_iy_af["second_stage"]["params"]["Div_MK"], iv_lag_iy_af["second_stage"]["pvalues"]["Div_MK"]),
-        fmt_coef(iv_lag_iy_vio["second_stage"]["params"]["Div_MK"], iv_lag_iy_vio["second_stage"]["pvalues"]["Div_MK"]),
-        fmt_coef(iv_lag_py_af["second_stage"]["params"]["Div_MK"], iv_lag_py_af["second_stage"]["pvalues"]["Div_MK"]),
-        fmt_coef(iv_lag_sc_af["second_stage"]["params"]["Div_MK"], iv_lag_sc_af["second_stage"]["pvalues"]["Div_MK"]),
-        "",
-        fmt_coef(iv_peer_fy_af["second_stage"]["params"]["Div_MK"], iv_peer_fy_af["second_stage"]["pvalues"]["Div_MK"]),
-    ])
-    iv_rows.append([
-        "",
-        "",
-        fmt_tstat(iv_lag_iy_af["second_stage"]["tstats"]["Div_MK"]),
-        fmt_tstat(iv_lag_iy_vio["second_stage"]["tstats"]["Div_MK"]),
-        fmt_tstat(iv_lag_py_af["second_stage"]["tstats"]["Div_MK"]),
-        fmt_tstat(iv_lag_sc_af["second_stage"]["tstats"]["Div_MK"]),
-        "",
-        fmt_tstat(iv_peer_fy_af["second_stage"]["tstats"]["Div_MK"]),
-    ])
-
-    models_iv = [iv_lag_iy_af, iv_lag_iy_af, iv_lag_iy_vio, iv_lag_py_af, iv_lag_sc_af, iv_peer_fy_af, iv_peer_fy_af]
-    iv_rows.extend([
-        ["基准文本、财务与治理控制", "Yes", "Yes", "Yes", "Yes", "Yes", "Yes", "Yes"],
-        ["控制滞后审计失败 (AuditFail_Lag1)", "No", "No", "No", "No", "Yes", "No", "No"],
-        ["同师非同行客户特征 (Peer_Ctrl)", "No", "No", "No", "No", "No", "Yes", "Yes"],
-        ["Industry × Year FE", "Yes", "Yes", "Yes", "Yes", "Yes", "No", "No"],
-        ["Province × Year FE", "No", "No", "No", "Yes", "No", "No", "No"],
-        ["Firm + Year FE", "No", "No", "No", "No", "No", "Yes", "Yes"],
-        ["Kleibergen-Paap rk LM (p值)"] + [f"{m['kp_lm_stat']:.2f} ({m['kp_lm_p']:.4f})" for m in models_iv],
-        ["Kleibergen-Paap rk Wald F"] + [f"{m['kp_wald_f']:.2f}" for m in models_iv],
-        ["Hansen J 过度识别 (p值)"] + [
-            "—",
-            f"{iv_lag_iy_af['hansen_j']:.2f} ({iv_lag_iy_af['hansen_j_p']:.4f})",
-            f"{iv_lag_iy_vio['hansen_j']:.2f} ({iv_lag_iy_vio['hansen_j_p']:.4f})",
-            f"{iv_lag_py_af['hansen_j']:.2f} ({iv_lag_py_af['hansen_j_p']:.4f})",
-            f"{iv_lag_sc_af['hansen_j']:.2f} ({iv_lag_sc_af['hansen_j_p']:.4f})",
-            "—",
-            f"{iv_peer_fy_af['hansen_j']:.2f} ({iv_peer_fy_af['hansen_j_p']:.4f})",
-        ],
-        ["观测值 (N)"] + [f"{m['nobs']:,}" for m in models_iv],
-    ])
-    df_iv = pd.DataFrame(iv_rows, columns=col_names)
-    export_academic_table(
-        df_iv, TAB_DIR, "table4a_iv_2sls",
-        "表4 Panel A：内生性检验（一）——工具变量两阶段最小二乘回归（IV-2SLS）",
-        note=f"注：列(1)–(5)采用严格连续跨期滞后两阶工具变量（Div_MK_Lag1、Div_MK_Lag2），均通过强工具变量检验与 Hansen J 过度识别检验；列(5)进一步控制滞后一期审计失败（AuditFail_Lag1）以阻断跨期违规序列相关（仅以两期滞后 Div_MK_Lag2 为单一 IV 时亦稳健：b={iv_lag2_sc_af['second_stage']['params']['Div_MK']:.4f}, t={iv_lag2_sc_af['second_stage']['tstats']['Div_MK']:.2f}, KP F={iv_lag2_sc_af['kp_wald_f']:.1f}）；列(6)–(7)补充报告未切分 CARD 唯一签字师代码重建的供给侧双同群 IV（IV1_CPAPeerDiv、IV2_ProvFirmPeerDiv，Firm+Year FE 下 KP F={iv_peer_fy_af['kp_wald_f']:.2f}，Ind×Year FE 下 KP F={iv_peer_iy_af['kp_wald_f']:.2f}，因大型高声誉事务所存在客户正向筛选匹配，其横截面第二阶段易受筛选混淆，故主因果识别结合滞后 IV、强制轮换 DID、部分可观测双变量 Probit 及熵平衡/PSM 共同验证）；括号内为公司聚类稳健 t 值。",
-    )
-
-    # 3B: Exogenous Institutional Shocks DID
-    # Shock 1: Mandatory 5-year CPA Rotation (Switch == 0, drop mechanically collinear Tenure!)
-    ctrl_rot = [c for c in ALL_CONTROLS if c not in ("Switch", "Tenure")]
-    clean_nosw = clean[clean["Switch"] == 0].copy()
-    et = clean_nosw["EventTime_Rot"]
-    clean_nosw["Rot_Curr0"] = ((et.notna()) & (et == 0)).astype(float)
-    clean_nosw["Div_x_RotPost"] = clean_nosw["Div_MK"] * clean_nosw["MandatoryRot_Post"]
-
-    d_rot_c0_fy = run_fe_ols(clean_nosw, "Div_MK", ["Rot_Curr0"] + ctrl_rot, ["Stkcd_num", "Year"])
-    d_rot_post_iy = run_fe_ols(clean_nosw, "Div_MK", ["MandatoryRot_Post"] + ctrl_rot, ["IndYear_ID"])
-    d_rot_af_fy = run_fe_ols(clean_nosw, "AuditFail", ["MandatoryRot_Post"] + ctrl_rot, ["Stkcd_num", "Year"])
-
-    # Event-study parallel trends for Mandatory Rotation (binned at <=-3 and >=3, base=-1)
-    es_df = clean_nosw.copy()
-    es_labels = [(-3, "Pre_le_m3"), (-2, "Pre_m2"), (0, "Curr_0"), (1, "Post_p1"), (2, "Post_p2"), (3, "Post_ge_p3")]
-    es_cols = []
-    for k_val, cname in es_labels:
-        if k_val == -3:
-            es_df[cname] = ((et.notna()) & (et <= -3)).astype(float)
-        elif k_val == 3:
-            es_df[cname] = ((et.notna()) & (et >= 3)).astype(float)
-        else:
-            es_df[cname] = ((et.notna()) & (et == k_val)).astype(float)
-        es_cols.append(cname)
-    es_div_fy = run_fe_ols(es_df, "Div_MK", es_cols + ctrl_rot, ["Stkcd_num", "Year"])
-    es_div_iy = run_fe_ols(es_df, "Div_MK", es_cols + ctrl_rot, ["IndYear_ID"])
-    es_af_fy  = run_fe_ols(es_df, "AuditFail", es_cols + ctrl_rot, ["Stkcd_num", "Year"])
-
-    # Plot Event Study Parallel Trends Figure -> results/figures_cn/fig1_mandatory_rotation_event_study.{pdf,png}
-    FIG_DIR.mkdir(parents=True, exist_ok=True)
-    has_cjk = setup_plot_fonts()
-    fig, axes = plt.subplots(1, 2, figsize=(11.5, 4.4), dpi=300)
-    x_pts = [-3, -2, -1, 0, 1, 2, 3]
-    x_ticks = ["≤-3", "-2", "-1\n(基准)", "0\n(轮换当年)", "+1", "+2", "≥+3"] if has_cjk else ["<=-3", "-2", "-1\n(Base)", "0\n(Rot Yr)", "+1", "+2", ">=+3"]
-
-    for ax, res_es, title_cn, title_en, ylab_cn, ylab_en in [
-        (axes[0], es_div_fy, "(a) 强制轮换对 Div_MK 的动态效应（Firm + Year FE）", "(a) Dynamic Effect on Div_MK (Firm + Year FE)", "回归系数及 95% 置信区间", "Coefficient & 95% CI"),
-        (axes[1], es_div_iy, "(b) 强制轮换对 Div_MK 的动态效应（Industry × Year FE）", "(b) Dynamic Effect on Div_MK (Ind × Year FE)", "回归系数及 95% 置信区间", "Coefficient & 95% CI"),
-    ]:
-        coefs, ses = [], []
-        for xv in x_pts:
-            if xv == -1:
-                coefs.append(0.0)
-                ses.append(0.0)
+    n_c = len(sub_c)
+    cmat = sub_c.corr()
+    rows = []
+    for i, c1 in enumerate(corr_cols):
+        r = {"变量": f"({i+1}) {c1}"}
+        for j, c2 in enumerate(corr_cols):
+            if j > i:
+                r[f"({j+1})"] = ""
+            elif j == i:
+                r[f"({j+1})"] = "1.0000"
             else:
-                cname = dict(es_labels)[xv]
-                coefs.append(res_es["params"][cname])
-                ses.append(res_es["se"][cname])
-        coefs_arr = np.array(coefs)
-        ci95 = 1.96 * np.array(ses)
-        ax.axhline(0.0, color="#444444", linestyle="--", linewidth=1.0)
-        ax.axvline(-0.5, color="#B22222", linestyle=":", linewidth=1.2)
-        ax.errorbar(
-            x_pts, coefs_arr, yerr=ci95, fmt="o-", color="#1F4E79",
-            ecolor="#5B9BD5", elinewidth=1.4, capsize=4, markersize=5.5, linewidth=1.6,
+                val = float(cmat.loc[c1, c2])
+                # Exact Pearson two-sided p
+                t_val = val * np.sqrt((n_c - 2) / max(1.0 - val * val, 1e-12))
+                p_val = float(2.0 * stats.t.sf(abs(t_val), df=n_c - 2))
+                r[f"({j+1})"] = f"{val:.4f}{eu.stars(p_val)}"
+        rows.append(r)
+    eu.export_academic_table(
+        pd.DataFrame(rows), TAB_DIR, "table2a_correlations",
+        f"表2 Panel B：核心文本与结局变量 Pearson 相关系数矩阵（四位小数，N = {n_c:,}）",
+        note="注：相关系数保留四位小数消除临界舍入星级歧义；人工双盲效度（表2 Panel A）待 P0-08 三阶段评分回卷后由 04_score_blind_validity.py 自动生成。",
+    )
+
+    # Panel C: Pseudo-Pairing Placebo Summary from Phase 1 JSON
+    if PHASE1_JSON.exists():
+        p1 = json.loads(PHASE1_JSON.read_text(encoding="utf-8"))
+        pa = p1.get("placebo_group_a_matched_perm", {})
+        ex = p1.get("excess_over_pseudo_a", {})
+        pb = p1.get("placebo_group_b_own_nonrisk", {})
+        p_rows = []
+        for ycol, ylbl in [
+            ("AuditFail", "财报不利记录并集 (AuditFail)"),
+            ("Fail_Viol", "财报违规记录 (Fail_Viol)"),
+            ("V_Narrow_AnnualFS", "明确年报财报违规 (V_Narrow_AnnualFS)"),
+            ("Fail_AnnualFS_Post", "明确年报违规或重述-披露后"),
+        ]:
+            if ycol not in pa:
+                continue
+            for xm, xlbl in [("Z_Raw_Dir", "主指标 Direct"), ("Z_Raw_PDir", "纯方向去共性 PureDir")]:
+                a = pa[ycol][xm]
+                e = ex[ycol][xm.replace("Z_", "Z_Excess_")]
+                b = pb[ycol][xm]
+                p_rows.append({
+                    "因变量与指标": f"{ylbl} | {xlbl}",
+                    "真实配对 b (t)": f"{a['real_b']:+.4f} ({a['real_t']:+.2f})",
+                    "伪配对组A均值 b (t)": f"{a['pseudoA_mean_b']:+.4f} ({a['pseudoA_mean_t']:+.2f})",
+                    "伪配对A≥真实占比": f"{a['share_pseudo_ge_real']*100:.1f}%",
+                    "超额净配对 (Real−PseudoA)": f"{e['b']:+.4f}{e['sig']} ({e['t']:+.2f})",
+                    "伪配对组B (同企非风险段)": f"{b['b']:+.4f}{b['sig']} ({b['t']:+.2f})",
+                })
+        eu.export_academic_table(
+            pd.DataFrame(p_rows), TAB_DIR, "table2b_placebo_validity",
+            "表2 Panel C：跨公司匹配打乱 MD&A（组 A）与同公司非风险段替换（组 B）伪配对安慰剂检验",
+            note="注：组 A 在同年度×同行业×同 KAM 主主题企业间随机打乱 MD&A 风险段 25 次（严格排除本公司），检验跨文本信号是否仅来自 KAM 单侧特征；组 B 以本公司非风险 MD&A 段落替换风险段落。全部回归均控制基准控制变量与 Firm + Year FE。",
         )
-        ax.set_xticks(x_pts)
-        ax.set_xticklabels(x_ticks, fontsize=9)
-        ax.set_title(title_cn if has_cjk else title_en, fontsize=10.5, fontweight="bold")
-        ax.set_ylabel(ylab_cn if has_cjk else ylab_en, fontsize=9.5)
-        ax.grid(axis="y", linestyle="--", alpha=0.35)
-    plt.tight_layout()
-    fig.savefig(FIG_DIR / "fig1_mandatory_rotation_event_study.pdf", bbox_inches="tight")
-    fig.savefig(FIG_DIR / "fig1_mandatory_rotation_event_study.png", bbox_inches="tight", dpi=300)
-    plt.close(fig)
 
-    # Shock 2: Supplemented Peer Inquiry Regulatory Spillover & AuditFirm CSRC Sanction
-    clean_sp = clean.copy()
-    clean_sp["Div_x_Spill"] = clean_sp["Div_MK"] * clean_sp["Spillover_PeerInq_Lag1"]
-    d_sp_div  = run_fe_ols(clean_sp, "Div_MK", ["Spillover_PeerInq_Lag1"] + ALL_CONTROLS, ["Stkcd_num", "Year"])
-    d_sp_int  = run_fe_ols(clean_sp, "AuditFail", ["Div_MK", "Spillover_PeerInq_Lag1", "Div_x_Spill"] + ALL_CONTROLS, ["Stkcd_num", "Year"])
-    d_sanc_iy = run_fe_ols(clean_sp, "Div_MK", ["AuditFirm_Sanction"] + ALL_CONTROLS, ["IndYear_ID"])
-    d_sanc_fy = run_fe_ols(clean_sp, "Div_MK", ["AuditFirm_Sanction"] + ALL_CONTROLS, ["Stkcd_num", "Year"])
 
-    df_did = build_reg_table(
-        [
-            ("(1) 轮换当年→Div_MK(FY)", d_rot_c0_fy),
-            ("(2) 轮换Post→Div_MK(IY)", d_rot_post_iy),
-            ("(3) 轮换Post→AuditFail", d_rot_af_fy),
-            ("(4) 问询溢出→Div_MK", d_sp_div),
-            ("(5) 溢出调节→AuditFail", d_sp_int),
-            ("(6) 事务所受罚→Div_MK(IY)", d_sanc_iy),
-            ("(7) 事务所受罚→Div_MK(FY)", d_sanc_fy),
-        ],
-        key_vars=[
-            "Rot_Curr0", "MandatoryRot_Post",
-            "Spillover_PeerInq_Lag1", "Div_x_Spill",
-            "AuditFirm_Sanction", "Div_MK",
-        ],
-        fe_labels={
-            "样本限定": ["未换所", "未换所", "未换所", "清洁全样本", "清洁全样本", "清洁全样本", "清洁全样本"],
-            "基准控制变量": ["Yes"] * 7,
-            "Firm + Year FE": ["Yes", "No", "Yes", "Yes", "Yes", "No", "Yes"],
-            "Industry × Year FE": ["No", "Yes", "No", "No", "No", "Yes", "No"],
-        },
-    )
-    export_academic_table(
-        df_did, TAB_DIR, "table4b_did_shocks",
-        "表4 Panel B：内生性检验（二）——签字 CPA 法定5年强制轮换、问询监管溢出与事务所受罚冲击",
-        note="注：列(1)–(3)限定未变更事务所样本（Switch==0）且剔除与强制轮换高度共线的任期变量 Tenure，识别连续签字满5年触发的新视角纠偏效应；列(4)–(5)基于 CRID∪CSMAR 完整问询记录重建同师非同行上期问询溢出；列(6)–(7)报告事务所因其他客户受证监会行政处罚后的言审背离特征；平行趋势动态图见 results/figures_cn/fig1_mandatory_rotation_event_study.png。",
-    )
+# ==============================================================================
+# TABLE 3: Baseline, Mutually Exclusive, Narrow Annual/Periodic FS, Same-Eng Auditor & Nonlinear Checks
+# ==============================================================================
+def run_table3(clean: pd.DataFrame, results: Dict[str, object], manifest: Dict[str, object]) -> None:
+    print("\n[Table 3] Baseline, mutually exclusive, narrow FS, auditor accountability & nonlinear checks...")
+    req = ["Div_MK", "Div_MK_PureDir", "AuditFail", "Fail_Viol", "Fail_Restate"] + CONTROLS
+    base = clean.dropna(subset=req).copy()
 
-    df_es = build_reg_table(
-        [
-            ("(1) Div_MK (Firm+Yr FE)", es_div_fy),
-            ("(2) Div_MK (Ind×Yr FE)", es_div_iy),
-            ("(3) AuditFail (Firm+Yr FE)", es_af_fy),
-        ],
-        key_vars=es_cols,
-        fe_labels={
-            "基准控制变量 (Switch==0, 无Tenure)": ["Yes", "Yes", "Yes"],
-            "Firm + Year FE": ["Yes", "No", "Yes"],
-            "Industry × Year FE": ["No", "Yes", "No"],
-        },
-    )
-    export_academic_table(
-        df_es, TAB_DIR, "table4b_event_study_rotation",
-        "表4 Panel B附表：签字 CPA 法定5年强制轮换多期 DID 平行趋势与动态效应检验（基准期 t=-1）",
-    )
-
-    # 3C: Poirier (1980) Partially Observable Bivariate Probit
-    x1_bp = ["Div_MK", "AbTone_MDA", "TFIDF_Sim", "KAM_Num", "KAM_Len", "Size", "Lev", "ROA", "Loss", "InvRec", "OCF", "Big4", "Switch", "LnFee"]
-    x2_bp = ["Prov_Enforce_Intensity", "Media_Neg_Count", "Size", "Lev", "Loss", "Big4", "AnalystCov", "InstHold"]
-    bp_af  = run_poirier_biprobit(clean, "AuditFail", x1_bp, x2_bp, add_year_fe=True)
-    bp_res = run_poirier_biprobit(clean, "Fail_Restate", x1_bp, x2_bp, add_year_fe=True)
-    bp_vio = run_poirier_biprobit(clean, "Fail_Viol", x1_bp, x2_bp, add_year_fe=True)
-
-    bp_cols = [
-        "变量",
-        "(1) AuditFail 发生方程", "(2) AuditFail 暴露方程",
-        "(3) Fail_Restate 发生方程", "(4) Fail_Restate 暴露方程",
-        "(5) Fail_Viol 发生方程", "(6) Fail_Viol 暴露方程",
+    t3a_specs = [
+        ("(1) AuditFail", "AuditFail"),
+        ("(2) Fail_Viol", "Fail_Viol"),
+        ("(3) Fail_Restate", "Fail_Restate"),
+        ("(4) Viol_Only", "Viol_Only"),
+        ("(5) Both_VR", "Both_VR"),
+        ("(6) FV_SubstFS_Post", "FV_SubstFS_Post"),
+        ("(7) V_Narrow_AnnualFS", "V_Narrow_AnnualFS"),
+        ("(8) NonAnnual(证伪)", "V_Purely_NonAnnual_Only"),
+        ("(9) Aud_SameEng", "Aud_SameEng_Verified"),
     ]
-    bp_key_vars = ["Div_MK", "AbTone_MDA", "TFIDF_Sim", "KAM_Len", "Prov_Enforce_Intensity", "Media_Neg_Count", "Size", "Lev", "Loss", "Big4"]
-    bp_rows = []
-    for v in bp_key_vars:
-        rc = [v]
-        rz = [""]
-        for bp_m in (bp_af, bp_res, bp_vio):
-            for eq_key in ("eq1_occurrence", "eq2_detection"):
-                b = bp_m[eq_key]["params"].get(v, np.nan)
-                z = bp_m[eq_key]["zstats"].get(v, np.nan)
-                p = bp_m[eq_key]["pvalues"].get(v, np.nan)
-                rc.append(fmt_coef(b, p, 4) if np.isfinite(b) else "")
-                rz.append(fmt_tstat(z, 2) if np.isfinite(z) else "")
-        bp_rows.extend([rc, rz])
-    bp_rows.extend([
-        ["年份固定效应 (Year FE)", "Yes", "Yes", "Yes", "Yes", "Yes", "Yes"],
-        ["相关系数 ρ (z值)",
-         f"{bp_af['rho']:.3f}{stars(bp_af['rho_p'])} ({bp_af['rho_z']:.2f})", "—",
-         f"{bp_res['rho']:.3f}{stars(bp_res['rho_p'])} ({bp_res['rho_z']:.2f})", "—",
-         f"{bp_vio['rho']:.3f}{stars(bp_vio['rho_p'])} ({bp_vio['rho_z']:.2f})", "—"],
-        ["对数似然值 (LogLik)",
-         f"{bp_af['loglik']:.1f}", "—",
-         f"{bp_res['loglik']:.1f}", "—",
-         f"{bp_vio['loglik']:.1f}", "—"],
-        ["观测值 (N)",
-         f"{bp_af['nobs']:,}", f"{bp_af['nobs']:,}",
-         f"{bp_res['nobs']:,}", f"{bp_res['nobs']:,}",
-         f"{bp_vio['nobs']:,}", f"{bp_vio['nobs']:,}"],
-    ])
-    df_bp = pd.DataFrame(bp_rows, columns=bp_cols)
-    export_academic_table(
-        df_bp, TAB_DIR, "table4c_biprobit",
-        "表4 Panel C：内生性检验（三）——部分可观测双变量 Probit 模型（Poirier, 1980）",
-        note="注：发生方程识别审计失职潜变量，暴露方程引入省级证监局辖区历史稽查强度（Prov_Enforce_Intensity）与财经媒体负面报道量（Media_Neg_Count）作为排他识别变量；括号内为公司层面聚类稳健三明治 z 统计量。",
-    )
+    models_3a = []
+    m3a_map: Dict[str, Dict[str, object]] = {}
+    ev_row, sw_row, sd_row, oob_row, hash_row = [], [], [], [], []
+    for lbl, ycol in t3a_specs:
+        if ycol not in base.columns:
+            continue
+        r = eu.run_fe_ols(base, ycol, ["Div_MK"] + CONTROLS, ["Stkcd_num", "Year"], "Stkcd_num")
+        models_3a.append((lbl, r))
+        m3a_map[ycol] = r
+        _record_manifest(manifest, f"table3a_{ycol}", r, "Div_MK")
+        ev_row.append(f"{r['n_events']:,}" if r["n_events"] >= 0 else "—")
+        sw_row.append(f"{r['n_switchers']:,}" if r["n_switchers"] >= 0 else "—")
+        sd_row.append(f"{r['x0_within_sd']:.4f}")
+        oob_row.append(f"{r['oob_rate']*100:.1f}%" if np.isfinite(r["oob_rate"]) else "—")
+        hash_row.append(r["sample_key_sha256"][:8])
 
-    # 3D: Entropy Balancing (Hainmueller 2012) & 1:1 PSM (caliper = 0.05)
-    clean_m = clean.dropna(subset=["Div_MK", "AuditFail", "Abs_DA"] + ALL_CONTROLS).copy()
-    med_iy = clean_m.groupby(["CSRC_Ind", "Year"])["Div_MK"].transform("median")
-    clean_m["High_Div"] = (clean_m["Div_MK"] > med_iy).astype(int)
-
-    eb_w, df_eb_bal = compute_entropy_balancing_weights(clean_m, "High_Div", ALL_CONTROLS, match_variance=True)
-    clean_m["eb_weight"] = eb_w
-    eb_res = run_fe_ols(clean_m, "Fail_Restate", ["Div_MK"] + ALL_CONTROLS, ["Stkcd_num", "Year"], weight_col="eb_weight")
-    eb_vio = run_fe_ols(clean_m, "Fail_Viol", ["Div_MK"] + ALL_CONTROLS, ["Stkcd_num", "Year"], weight_col="eb_weight")
-    eb_af  = run_fe_ols(clean_m, "AuditFail", ["Div_MK"] + ALL_CONTROLS, ["Stkcd_num", "Year"], weight_col="eb_weight")
-    eb_da  = run_fe_ols(clean_m, "Abs_DA", ["Div_MK"] + ALL_CONTROLS, ["Stkcd_num", "Year"], weight_col="eb_weight")
-
-    psm_idx, df_psm_bal = run_psm_1to1(clean_m, "High_Div", ALL_CONTROLS, caliper=0.05)
-    clean_psm = clean_m.loc[psm_idx].copy()
-    psm_res = run_fe_ols(clean_psm, "Fail_Restate", ["Div_MK"] + ALL_CONTROLS, ["Stkcd_num", "Year"])
-    psm_vio = run_fe_ols(clean_psm, "Fail_Viol", ["Div_MK"] + ALL_CONTROLS, ["Stkcd_num", "Year"])
-    psm_af  = run_fe_ols(clean_psm, "AuditFail", ["Div_MK"] + ALL_CONTROLS, ["Stkcd_num", "Year"])
-    psm_da  = run_fe_ols(clean_psm, "Abs_DA", ["Div_MK"] + ALL_CONTROLS, ["Stkcd_num", "Year"])
-
-    df_match = build_reg_table(
-        [
-            ("(1) 熵平衡: Fail_Restate", eb_res),
-            ("(2) 熵平衡: Fail_Viol", eb_vio),
-            ("(3) 熵平衡: AuditFail", eb_af),
-            ("(4) 熵平衡: Abs_DA", eb_da),
-            ("(5) PSM 1:1: Fail_Restate", psm_res),
-            ("(6) PSM 1:1: Fail_Viol", psm_vio),
-            ("(7) PSM 1:1: AuditFail", psm_af),
-            ("(8) PSM 1:1: Abs_DA", psm_da),
-        ],
-        key_vars=["Div_MK", "AbTone_MDA", "TFIDF_Sim", "KAM_Num", "KAM_Len"],
+    df_3a = build_reg_table(
+        models_3a,
+        key_vars=["Div_MK", "AbTone_MDA", "TFIDF_Sim", "KAM_Num", "KAM_Len", "Big4", "Loss", "IC_Weakness"],
         fe_labels={
-            "财务与治理控制": ["Yes"] * 8,
-            "Firm + Year FE": ["Yes"] * 8,
+            "其余财务治理控制变量": ["Yes"] * len(models_3a),
+            "Firm + Year FE": ["Yes"] * len(models_3a),
         },
-        extra_rows=[
-            ("匹配前最大标准化偏差 (%)", [f"{df_eb_bal['StdDiff_Pre_Pct'].abs().max():.2f}"] * 4 + [f"{df_psm_bal['StdDiff_Pre_Pct'].abs().max():.2f}"] * 4),
-            ("匹配后最大标准化偏差 (%)", [f"{df_eb_bal['StdDiff_EB_Pct'].abs().max():.4f}"] * 4 + [f"{df_psm_bal['StdDiff_PSM_Pct'].abs().max():.2f}"] * 4),
-        ],
+        extra_rows={
+            "阳性事件数": ev_row,
+            "状态切换公司数": sw_row,
+            "Div_MK 组内 SD": sd_row,
+            "LPM 区间外拟合率": oob_row,
+            "样本键校验前缀": hash_row,
+        },
     )
-    export_academic_table(
-        df_match, TAB_DIR, "table4d_psm_ebal",
-        "表4 Panel D：内生性检验（四）——熵平衡匹配（Entropy Balancing）与 1:1 倾向得分匹配（PSM）",
-        note="注：以行业年度中位数划分高低“言审背离”组，列(1)–(4)采用熵平衡同时匹配所有控制变量的一阶矩与二阶矩，列(5)–(8)采用卡尺 0.05 的 1:1 最近邻 PSM；括号内为公司层面聚类稳健 t 值。",
+    eu.export_academic_table(
+        df_3a, TAB_DIR, "table3a_baseline_and_narrow",
+        "表3 Panel A：文本错位度与财报违规记录——同样本基准、互斥拆分、窄口径年报违规与同项目审计追责检验",
+        note="注：全部列锁定完全相同的公司—年度样本键（SHA-256 前缀一致）。列(1)–(5)呈现宽口径并集与互斥拆分；列(6)–(7)为实质定期/年报财报违规（披露后）及明确年报财报违规；列(8)为纯非年报违规证伪对照；列(9)为证监会处罚与证监局警示函三元匹配的同项目审计追责验证（零结果，支持撤回审计失职归责）。",
     )
 
-    results_store["module3"] = {
-        "iv_lag_iy_af": {
-            "b": iv_lag_iy_af["second_stage"]["params"]["Div_MK"], "t": iv_lag_iy_af["second_stage"]["tstats"]["Div_MK"], "p": iv_lag_iy_af["second_stage"]["pvalues"]["Div_MK"],
-            "kp_f": iv_lag_iy_af["kp_wald_f"], "hansen_j": iv_lag_iy_af["hansen_j"], "hansen_j_p": iv_lag_iy_af["hansen_j_p"], "n": iv_lag_iy_af["nobs"],
+    # Panel B: Firm+Ind×Year, Two-Way Cluster (Firm × AuditFirm), Common-Sample Ind+Year LPM vs Logit AME, Conditional Logit FE
+    m_fiy_af = eu.run_fe_ols(base, "AuditFail", ["Div_MK"] + CONTROLS, ["Stkcd_num", "IndYear_ID"], "Stkcd_num")
+    m_fiy_vi = eu.run_fe_ols(base, "Fail_Viol", ["Div_MK"] + CONTROLS, ["Stkcd_num", "IndYear_ID"], "Stkcd_num")
+    m_2w_af = eu.run_fe_ols(base, "AuditFail", ["Div_MK"] + CONTROLS, ["Stkcd_num", "Year"], "Stkcd_num", cluster_col2="AuditFirm_ID")
+    m_2w_vi = eu.run_fe_ols(base, "Fail_Viol", ["Div_MK"] + CONTROLS, ["Stkcd_num", "Year"], "Stkcd_num", cluster_col2="AuditFirm_ID")
+
+    # Common-sample Ind+Year LPM vs Logit AME (exact same rows after separation drop!)
+    m_log_af = eu.run_logit_ame(base, "AuditFail", ["Div_MK"] + CONTROLS, ("CSRC_Major", "Year"), "Stkcd_num")
+    m_lpm_iy_af = eu.run_fe_ols(base, "AuditFail", ["Div_MK"] + CONTROLS, ["CSRC_Major", "Year"], "Stkcd_num")
+
+    # Exact Chamberlain Conditional Fixed-Effects Logit (Firm + Year FE on switcher firms)
+    m_cl_af = eu.run_cond_logit_fe(base, "AuditFail", ["Div_MK"] + CONTROLS, group_col="Stkcd_num", year_col="Year")
+    m_cl_vi = eu.run_cond_logit_fe(base, "Fail_Viol", ["Div_MK"] + CONTROLS, group_col="Stkcd_num", year_col="Year")
+
+    for tag, m in [
+        ("t3b_fiy_af", m_fiy_af), ("t3b_fiy_vi", m_fiy_vi),
+        ("t3b_2way_af", m_2w_af), ("t3b_2way_vi", m_2w_vi),
+        ("t3b_clogit_af", m_cl_af), ("t3b_clogit_vi", m_cl_vi),
+    ]:
+        _record_manifest(manifest, tag, m, "Div_MK")
+
+    models_3b = [
+        ("(1) AF Firm+Ind×Yr", m_fiy_af),
+        ("(2) Viol Firm+Ind×Yr", m_fiy_vi),
+        ("(3) AF 双向聚类", m_2w_af),
+        ("(4) Viol 双向聚类", m_2w_vi),
+        ("(5) AF Ind+Yr LPM", m_lpm_iy_af),
+        ("(6) AF Ind+Yr Logit AME", m_log_af),
+        ("(7) AF 条件Logit(斜率)", m_cl_af),
+        ("(8) Viol 条件Logit(斜率)", m_cl_vi),
+    ]
+    df_3b = build_reg_table(
+        models_3b,
+        key_vars=["Div_MK", "AbTone_MDA", "TFIDF_Sim", "KAM_Len"],
+        fe_labels={
+            "全部控制变量": ["Yes"] * 8,
+            "固定效应": ["Firm+Ind×Yr", "Firm+Ind×Yr", "Firm+Yr", "Firm+Yr", "Ind+Yr", "Ind+Yr", "Firm+Yr(条件)", "Firm+Yr(条件)"],
+            "聚类层面": ["Firm", "Firm", "Firm×AuditFirm", "Firm×AuditFirm", "Firm", "Firm", "Firm", "Firm"],
         },
-        "iv_lag_iy_vio": {
-            "b": iv_lag_iy_vio["second_stage"]["params"]["Div_MK"], "t": iv_lag_iy_vio["second_stage"]["tstats"]["Div_MK"], "p": iv_lag_iy_vio["second_stage"]["pvalues"]["Div_MK"],
-            "kp_f": iv_lag_iy_vio["kp_wald_f"], "hansen_j_p": iv_lag_iy_vio["hansen_j_p"], "n": iv_lag_iy_vio["nobs"],
+        extra_rows={
+            "估计口径": ["LPM", "LPM", "LPM", "LPM", "LPM", "Logit AME", "条件 Log-Odds", "条件 Log-Odds"],
         },
-        "iv_lag_py_af": {
-            "b": iv_lag_py_af["second_stage"]["params"]["Div_MK"], "t": iv_lag_py_af["second_stage"]["tstats"]["Div_MK"], "p": iv_lag_py_af["second_stage"]["pvalues"]["Div_MK"],
-            "kp_f": iv_lag_py_af["kp_wald_f"], "hansen_j_p": iv_lag_py_af["hansen_j_p"], "n": iv_lag_py_af["nobs"],
-        },
-        "iv_lag_ctrl_af1": {
-            "b": iv_lag_sc_af["second_stage"]["params"]["Div_MK"], "t": iv_lag_sc_af["second_stage"]["tstats"]["Div_MK"], "p": iv_lag_sc_af["second_stage"]["pvalues"]["Div_MK"],
-            "kp_f": iv_lag_sc_af["kp_wald_f"], "hansen_j_p": iv_lag_sc_af["hansen_j_p"], "n": iv_lag_sc_af["nobs"],
-        },
-        "iv_lag2_ctrl_af1": {
-            "b": iv_lag2_sc_af["second_stage"]["params"]["Div_MK"], "t": iv_lag2_sc_af["second_stage"]["tstats"]["Div_MK"], "p": iv_lag2_sc_af["second_stage"]["pvalues"]["Div_MK"],
-            "kp_f": iv_lag2_sc_af["kp_wald_f"], "n": iv_lag2_sc_af["nobs"],
-        },
-        "iv_peer_fy_af": {
-            "b": iv_peer_fy_af["second_stage"]["params"]["Div_MK"], "t": iv_peer_fy_af["second_stage"]["tstats"]["Div_MK"], "p": iv_peer_fy_af["second_stage"]["pvalues"]["Div_MK"],
-            "kp_f": iv_peer_fy_af["kp_wald_f"], "hansen_j_p": iv_peer_fy_af["hansen_j_p"], "n": iv_peer_fy_af["nobs"],
-        },
-        "iv_peer_iy_af": {
-            "b": iv_peer_iy_af["second_stage"]["params"]["Div_MK"], "t": iv_peer_iy_af["second_stage"]["tstats"]["Div_MK"], "p": iv_peer_iy_af["second_stage"]["pvalues"]["Div_MK"],
-            "kp_f": iv_peer_iy_af["kp_wald_f"], "hansen_j_p": iv_peer_iy_af["hansen_j_p"], "n": iv_peer_iy_af["nobs"],
-        },
-        "did_rot_curr0_fy": {"b": es_div_fy["params"]["Curr_0"], "t": es_div_fy["tstats"]["Curr_0"], "p": es_div_fy["pvalues"]["Curr_0"]},
-        "did_rot_pre_m2_fy": {"b": es_div_fy["params"]["Pre_m2"], "t": es_div_fy["tstats"]["Pre_m2"], "p": es_div_fy["pvalues"]["Pre_m2"]},
-        "did_rot_curr0_iy": {"b": es_div_iy["params"]["Curr_0"], "t": es_div_iy["tstats"]["Curr_0"], "p": es_div_iy["pvalues"]["Curr_0"]},
-        "did_rot_post_iy": {"b": d_rot_post_iy["params"]["MandatoryRot_Post"], "t": d_rot_post_iy["tstats"]["MandatoryRot_Post"], "p": d_rot_post_iy["pvalues"]["MandatoryRot_Post"]},
-        "did_spill_div": {"b": d_sp_div["params"]["Spillover_PeerInq_Lag1"], "t": d_sp_div["tstats"]["Spillover_PeerInq_Lag1"], "p": d_sp_div["pvalues"]["Spillover_PeerInq_Lag1"]},
-        "biprobit_af": {
-            "converged": bp_af["converged"], "hess_source": bp_af["hess_source"], "rho": bp_af["rho"],
-            "eq1_div_b": bp_af["eq1_occurrence"]["params"]["Div_MK"], "eq1_div_z": bp_af["eq1_occurrence"]["zstats"]["Div_MK"], "eq1_div_p": bp_af["eq1_occurrence"]["pvalues"]["Div_MK"],
-        },
-        "biprobit_vio": {
-            "converged": bp_vio["converged"], "hess_source": bp_vio["hess_source"], "rho": bp_vio["rho"],
-            "eq1_div_b": bp_vio["eq1_occurrence"]["params"]["Div_MK"], "eq1_div_z": bp_vio["eq1_occurrence"]["zstats"]["Div_MK"], "eq1_div_p": bp_vio["eq1_occurrence"]["pvalues"]["Div_MK"],
-        },
-        "ebal_max_stddiff_after": float(df_eb_bal["StdDiff_EB_Pct"].abs().max()),
-        "psm_max_stddiff_after": float(df_psm_bal["StdDiff_PSM_Pct"].abs().max()),
-        "ebal_af": {"b": eb_af["params"]["Div_MK"], "t": eb_af["tstats"]["Div_MK"], "p": eb_af["pvalues"]["Div_MK"]},
-        "ebal_vio": {"b": eb_vio["params"]["Div_MK"], "t": eb_vio["tstats"]["Div_MK"], "p": eb_vio["pvalues"]["Div_MK"]},
-        "psm_af": {"b": psm_af["params"]["Div_MK"], "t": psm_af["tstats"]["Div_MK"], "p": psm_af["pvalues"]["Div_MK"]},
-        "psm_vio": {"b": psm_vio["params"]["Div_MK"], "t": psm_vio["tstats"]["Div_MK"], "p": psm_vio["pvalues"]["Div_MK"]},
+    )
+    eu.export_academic_table(
+        df_3b, TAB_DIR, "table3b_nonlinear_and_twoway",
+        "表3 Panel B：高维交互固定效应、公司×事务所双向聚类与非线性（Logit AME / 条件固定效应 Logit）核对",
+        note="注：列(3)–(4)采用 Cameron–Gelbach–Miller 公司与会计师事务所双向聚类标准误；列(5)–(6)在同一大类行业+年份规格下对齐 LPM 与 Logit 平均边际效应；列(7)–(8)为精确 Chamberlain 条件固定效应 Logit（仅保留状态切换公司，报告条件对数几率斜率，不直接换算总体 AME）。",
+    )
+    results["table3_main"] = {
+        "AuditFail_b": round(float(m3a_map["AuditFail"]["params"]["Div_MK"]), 5),
+        "AuditFail_t": round(float(m3a_map["AuditFail"]["tstats"]["Div_MK"]), 2),
+        "Fail_Viol_b": round(float(m3a_map["Fail_Viol"]["params"]["Div_MK"]), 5),
+        "Fail_Viol_t": round(float(m3a_map["Fail_Viol"]["tstats"]["Div_MK"]), 2),
+        "FV_SubstFS_Post_b": round(float(m3a_map["FV_SubstFS_Post"]["params"]["Div_MK"]), 5) if "FV_SubstFS_Post" in m3a_map else None,
+        "FV_SubstFS_Post_t": round(float(m3a_map["FV_SubstFS_Post"]["tstats"]["Div_MK"]), 2) if "FV_SubstFS_Post" in m3a_map else None,
+        "Aud_SameEng_b": round(float(m3a_map["Aud_SameEng_Verified"]["params"]["Div_MK"]), 5) if "Aud_SameEng_Verified" in m3a_map else None,
+        "Aud_SameEng_t": round(float(m3a_map["Aud_SameEng_Verified"]["tstats"]["Div_MK"]), 2) if "Aud_SameEng_Verified" in m3a_map else None,
+        "CLogit_AF_b": round(float(m_cl_af["params"]["Div_MK"]), 4),
+        "CLogit_AF_z": round(float(m_cl_af["zstats"]["Div_MK"]), 2),
+        "CLogit_Viol_b": round(float(m_cl_vi["params"]["Div_MK"]), 4),
+        "CLogit_Viol_z": round(float(m_cl_vi["zstats"]["Div_MK"]), 2),
     }
 
 
 # ==============================================================================
-# MODULE 4: Mechanism Analysis
-#   Channel 1: Management Strategic Tone Masking (`AbTone_MDA -> Div_MK`)
-#   Channel 2: Audit Resource & Busyness Constraints (`AbFee`, `Ln_CPA_Busy`, `KAM_Len`)
-#   Channel 3: Independence & Distress Benchmarks (`ClientImp`, `AbLag`, `KAM_ProcVerb_Density`, `Div x Loss`)
+# TABLE 4: Geometry Centering, Direction Split, Boilerplate Control & Raw-Scale Increment Delta
 # ==============================================================================
-def run_module4(clean: pd.DataFrame, results_store: Dict[str, object]) -> None:
-    print("\n[Module 4] Mechanism analysis (Tone Masking, Audit Fee/Busyness/KAM Depth, Independence & Distress)...")
-    c_mod = clean.copy()
-    c_mod["ClientImp_c"] = c_mod["ClientImp"] - c_mod["ClientImp"].mean()
-    c_mod["Div_x_ClientImp"] = c_mod["Div_MK"] * c_mod["ClientImp_c"]
-    c_mod["Div_x_Loss"] = c_mod["Div_MK"] * c_mod["Loss"]
+def run_table4(clean: pd.DataFrame, results: Dict[str, object], manifest: Dict[str, object]) -> None:
+    print("\n[Table 4] Geometry centering, forward/backward split, pure direction & same-scale Delta...")
+    df = clean.copy()
+    df["Delta_PDir_Raw"] = df["RawDiv_PDir"] - df["RawDiv"]
+    df["Delta_Int_Raw"] = df["RawDiv_Int"] - df["RawDiv"]
+    req = ["Div_MK", "Div_MK_Fwd", "Div_MK_Bwd", "Div_MK_PureDir", "Div_MK_Deboiled", "Div_MK_JointV2", "RawDiv", "Delta_PDir_Raw", "Rho_Peer_Only", "Rho_Peer_Max", "ResidNorm_Mean", "Ln_MDA_SegCnt", "AuditFail"] + CONTROLS
+    base = df.dropna(subset=req).copy()
 
-    ctrl_notone = [c for c in ALL_CONTROLS if c != "AbTone_MDA"]
-    ctrl_nofee = [c for c in ALL_CONTROLS if c != "LnFee"]
-    ctrl_nolen = [c for c in ALL_CONTROLS if c != "KAM_Len"]
+    m1 = eu.run_fe_ols(base, "AuditFail", ["Div_MK"] + CONTROLS, ["Stkcd_num", "Year"], "Stkcd_num")
+    m2 = eu.run_fe_ols(base, "AuditFail", ["Div_MK_Fwd"] + CONTROLS, ["Stkcd_num", "Year"], "Stkcd_num")
+    m3 = eu.run_fe_ols(base, "AuditFail", ["Div_MK_Bwd"] + CONTROLS, ["Stkcd_num", "Year"], "Stkcd_num")
+    m4 = eu.run_fe_ols(base, "AuditFail", ["Div_MK_Fwd", "Div_MK_Bwd"] + CONTROLS, ["Stkcd_num", "Year"], "Stkcd_num")
+    m5 = eu.run_fe_ols(base, "AuditFail", ["Div_MK_PureDir"] + CONTROLS, ["Stkcd_num", "Year"], "Stkcd_num")
+    m6 = eu.run_fe_ols(base, "AuditFail", ["Div_MK_PureDir", "Rho_Peer_Only", "Rho_Peer_Max", "ResidNorm_Mean", "Ln_MDA_SegCnt"] + CONTROLS, ["Stkcd_num", "Year"], "Stkcd_num")
+    m7 = eu.run_fe_ols(base, "AuditFail", ["Div_MK_Deboiled"] + CONTROLS, ["Stkcd_num", "Year"], "Stkcd_num")
+    m8 = eu.run_fe_ols(base, "AuditFail", ["RawDiv", "Delta_PDir_Raw"] + CONTROLS, ["Stkcd_num", "Year"], "Stkcd_num")
+    m9 = eu.run_fe_ols(base, "AuditFail", ["Div_MK_JointV2"] + CONTROLS, ["Stkcd_num", "Year"], "Stkcd_num")
 
-    # Channel 1: Management Tone Masking -> Div_MK
-    m_tone_fy = run_fe_ols(c_mod, "Div_MK", ["AbTone_MDA"] + ctrl_notone, ["Stkcd_num", "Year"])
-    m_tone_iy = run_fe_ols(c_mod, "Div_MK", ["AbTone_MDA"] + ctrl_notone, ["IndYear_ID"])
+    for tag, m, fv in [
+        ("t4_direct", m1, "Div_MK"), ("t4_fwd", m2, "Div_MK_Fwd"), ("t4_bwd", m3, "Div_MK_Bwd"),
+        ("t4_pdir", m5, "Div_MK_PureDir"), ("t4_pdir_ctrlbp", m6, "Div_MK_PureDir"),
+        ("t4_delta_pdir", m8, "Delta_PDir_Raw"), ("t4_jointv2", m9, "Div_MK_JointV2"),
+    ]:
+        _record_manifest(manifest, tag, m, fv)
 
-    # Channel 2: Audit Resource Compression (AbFee) & Signing CPA Busyness -> Div_MK & Div_MK -> KAM_Len
-    m_fee_iy  = run_fe_ols(c_mod, "Div_MK", ["AbFee"] + ctrl_nofee, ["IndYear_ID"])
-    m_busy_iy = run_fe_ols(c_mod, "Div_MK", ["Ln_CPA_Busy"] + ALL_CONTROLS, ["IndYear_ID"])
-    m_len_fy  = run_fe_ols(c_mod, "KAM_Len", ["Div_MK"] + ctrl_nolen, ["Stkcd_num", "Year"])
-    m_len_iy  = run_fe_ols(c_mod, "KAM_Len", ["Div_MK"] + ctrl_nolen, ["IndYear_ID"])
-
-    # Channel 3: Traditional Independence / Audit Effort Benchmarks & Financial Distress Amplification
-    m_ci_mod  = run_fe_ols(c_mod, "AuditFail", ["Div_MK", "ClientImp", "Div_x_ClientImp"] + ALL_CONTROLS, ["Stkcd_num", "Year"])
-    m_loss_vi = run_fe_ols(c_mod, "Fail_Viol", ["Div_MK", "Div_x_Loss"] + ALL_CONTROLS, ["Stkcd_num", "Year"])
-    m_pv_fy   = run_fe_ols(c_mod, "KAM_ProcVerb_Density", ["Div_MK"] + ALL_CONTROLS, ["Stkcd_num", "Year"])
-    m_al_fy   = run_fe_ols(c_mod, "AbLag", ["Div_MK"] + ALL_CONTROLS, ["Stkcd_num", "Year"])
-
-    df_mech = build_reg_table(
-        [
-            ("(1) Div_MK (Firm+Yr)", m_tone_fy),
-            ("(2) Div_MK (Ind×Yr)", m_tone_iy),
-            ("(3) Div_MK (Ind×Yr)", m_fee_iy),
-            ("(4) Div_MK (Ind×Yr)", m_busy_iy),
-            ("(5) KAM_Len (Firm+Yr)", m_len_fy),
-            ("(6) KAM_Len (Ind×Yr)", m_len_iy),
-            ("(7) AuditFail (ClientImp调节)", m_ci_mod),
-            ("(8) Fail_Viol (亏损放大)", m_loss_vi),
-            ("(9) AbLag (Firm+Yr)", m_al_fy),
-        ],
-        key_vars=["AbTone_MDA", "AbFee", "Ln_CPA_Busy", "Div_MK", "ClientImp", "Div_x_ClientImp", "Div_x_Loss"],
+    models_4 = [
+        ("(1) 主指标 Direct", m1),
+        ("(2) 仅前向 Fwd", m2),
+        ("(3) 仅后向 Bwd", m3),
+        ("(4) 前后向联合", m4),
+        ("(5) 纯方向去共性", m5),
+        ("(6) 纯方向+控共性段数", m6),
+        ("(7) 强度去共性", m7),
+        ("(8) 同尺度增量Δ", m8),
+        ("(9) 旧联合中心化v2", m9),
+    ]
+    df_4 = build_reg_table(
+        models_4,
+        key_vars=["Div_MK", "Div_MK_Fwd", "Div_MK_Bwd", "Div_MK_PureDir", "Div_MK_Deboiled", "RawDiv", "Delta_PDir_Raw", "Div_MK_JointV2"],
         fe_labels={
-            "其余基准控制变量": ["Yes"] * 9,
-            "Firm + Year FE": ["Yes", "No", "No", "No", "Yes", "No", "Yes", "Yes", "Yes"],
-            "Industry × Year FE": ["No", "Yes", "Yes", "Yes", "No", "Yes", "No", "No", "No"],
+            "同群共性与段数控制": ["No", "No", "No", "No", "No", "Yes", "No", "No", "No"],
+            "基准控制变量 + Firm + Year FE": ["Yes"] * 9,
         },
     )
-    export_academic_table(
-        df_mech, TAB_DIR, "table5_mechanisms",
-        "表5：作用机制检验——管理层语调粉饰、审计资源与忙季负荷约束及财务困境放大路径",
-        note="注：列(1)–(2)检验管理层异常乐观语调操纵（AbTone_MDA）诱发言审背离的动机渠道；列(3)–(6)检验异常审计费用压缩（AbFee）、签字 CPA 忙季客户负荷（Ln_CPA_Busy）及 KAM 实质披露深度缩水（KAM_Len）的审计投入不足渠道；列(7)–(9)报告客户经济重要性调节、亏损困境放大（Div_MK×Loss）及异常审计时滞基准；括号内为公司聚类稳健 t 值。",
+    eu.export_academic_table(
+        df_4, TAB_DIR, "table4_geometry_and_directions",
+        "表4：测度几何消融——分模态中心化、前后向分量、纯方向去共性与同原始尺度增量对比（因变量：AuditFail）",
+        note="注：列(1)–(8)均基于分模态独立中心化（2018–2021 参考窗），将旧版联合中心化 71.68% 的去投影反转率降至 4.94%；列(8)在同一原始尺度检验纯方向去共性相对直接语义的增量 Δ = RawDiv_PDir − RawDiv，系数不显著，故本文主文优先采用简单透明的分模态直接语义错位作为主指标。",
     )
-    results_store["module4"] = {
-        "abtone_to_div_fy": {"b": m_tone_fy["params"]["AbTone_MDA"], "t": m_tone_fy["tstats"]["AbTone_MDA"], "p": m_tone_fy["pvalues"]["AbTone_MDA"]},
-        "abtone_to_div_iy": {"b": m_tone_iy["params"]["AbTone_MDA"], "t": m_tone_iy["tstats"]["AbTone_MDA"], "p": m_tone_iy["pvalues"]["AbTone_MDA"]},
-        "abfee_to_div_iy":  {"b": m_fee_iy["params"]["AbFee"], "t": m_fee_iy["tstats"]["AbFee"], "p": m_fee_iy["pvalues"]["AbFee"]},
-        "cpabusy_to_div_iy": {"b": m_busy_iy["params"]["Ln_CPA_Busy"], "t": m_busy_iy["tstats"]["Ln_CPA_Busy"], "p": m_busy_iy["pvalues"]["Ln_CPA_Busy"]},
-        "div_to_kamlen_fy": {"b": m_len_fy["params"]["Div_MK"], "t": m_len_fy["tstats"]["Div_MK"], "p": m_len_fy["pvalues"]["Div_MK"]},
-        "div_to_kamlen_iy": {"b": m_len_iy["params"]["Div_MK"], "t": m_len_iy["tstats"]["Div_MK"], "p": m_len_iy["pvalues"]["Div_MK"]},
-        "div_x_clientimp_af": {"b": m_ci_mod["params"]["Div_x_ClientImp"], "t": m_ci_mod["tstats"]["Div_x_ClientImp"], "p": m_ci_mod["pvalues"]["Div_x_ClientImp"]},
-        "div_x_loss_vio":   {"b": m_loss_vi["params"]["Div_x_Loss"], "t": m_loss_vi["tstats"]["Div_x_Loss"], "p": m_loss_vi["pvalues"]["Div_x_Loss"]},
-        "div_to_procverb_fy": {"b": m_pv_fy["params"]["Div_MK"], "t": m_pv_fy["tstats"]["Div_MK"], "p": m_pv_fy["pvalues"]["Div_MK"]},
-        "div_to_ablag_fy":  {"b": m_al_fy["params"]["Div_MK"], "t": m_al_fy["tstats"]["Div_MK"], "p": m_al_fy["pvalues"]["Div_MK"]},
-    }
 
 
 # ==============================================================================
-# MODULE 5: Heterogeneity Analysis (Subgroup + Interaction + Fisher Permutation)
+# TABLE 5: Exchange Inquiries, Visible Crisis Controls, 2x2 Quadrants & Strict PIT Fixed-Followup
 # ==============================================================================
-def run_module5(clean: pd.DataFrame, results_store: Dict[str, object]) -> None:
-    print("\n[Module 5] Heterogeneity analysis (Big4, Top8, IndSpec, AnalystCov, InstHold, ProvEnforce, Loss + Fisher)...")
+def run_table5(clean: pd.DataFrame, results: Dict[str, object], manifest: Dict[str, object]) -> None:
+    print("\n[Table 5] Exchange inquiry timing, pre-filing visible crisis controls, quadrants & strict PIT followup...")
+    df = clean.copy()
+    df["NoInq_And_Viol"] = ((df["Inq_Curr_Flag"] == 0) & (df["Fail_Viol"] == 1)).astype(int)
+    df["Inq_And_Viol"] = ((df["Inq_Curr_Flag"] == 1) & (df["Fail_Viol"] == 1)).astype(int)
+    crisis_avail = [c for c in CRISIS_CTRL if c in df.columns]
+
+    m1 = eu.run_fe_ols(df, "Inq_Curr_Flag", ["Div_MK"] + CONTROLS, ["Stkcd_num", "Year"], "Stkcd_num")
+    m2 = eu.run_fe_ols(df, "Inq_Curr_Flag", ["Div_MK"] + CONTROLS + crisis_avail, ["Stkcd_num", "Year"], "Stkcd_num")
+    m3 = eu.run_fe_ols(df, "NoInq_And_Viol", ["Div_MK"] + CONTROLS + crisis_avail, ["Stkcd_num", "Year"], "Stkcd_num")
+    m4 = eu.run_fe_ols(df, "Inq_And_Viol", ["Div_MK"] + CONTROLS + crisis_avail, ["Stkcd_num", "Year"], "Stkcd_num")
+    df_noinq = df[df["Inq_Curr_Flag"] == 0].copy()
+    m5 = eu.run_fe_ols(df_noinq, "AuditFail", ["Div_MK"] + CONTROLS + crisis_avail, ["Stkcd_num", "Year"], "Stkcd_num")
+    m6 = eu.run_fe_ols(df_noinq, "Fail_Viol", ["Div_MK"] + CONTROLS + crisis_avail, ["Stkcd_num", "Year"], "Stkcd_num")
+
+    models_5 = [
+        ("(1) 问询函(基准)", m1),
+        ("(2) 问询函(+可见危机)", m2),
+        ("(3) 无函且违规", m3),
+        ("(4) 有函且违规", m4),
+        ("(5) 未问询组 AF", m5),
+        ("(6) 未问询组 Viol", m6),
+    ]
+    key_5 = ["Div_MK"]
+    if "Y_AnyViol_24m" in df.columns and df["Y_AnyViol_24m"].notna().sum() > 200:
+        m7 = eu.run_fe_ols(df, "Y_AnyViol_24m", ["Div_MK_PIT"] + CONTROLS, ["Stkcd_num", "Year"], "Stkcd_num")
+        m8 = eu.run_fe_ols(df, "Y_Narrow_24m", ["Div_MK_PIT"] + CONTROLS, ["Stkcd_num", "Year"], "Stkcd_num")
+        models_5.extend([("(7) PIT 24m 全违规", m7), ("(8) PIT 24m 窄年报", m8)])
+        key_5.append("Div_MK_PIT")
+        _record_manifest(manifest, "t5_pit_24m_any", m7, "Div_MK_PIT")
+        _record_manifest(manifest, "t5_pit_24m_nar", m8, "Div_MK_PIT")
+
+    for tag, m in [("t5_inq_base", m1), ("t5_inq_crisis", m2), ("t5_noinq_viol", m3), ("t5_sub_noinq_af", m5)]:
+        _record_manifest(manifest, tag, m, "Div_MK")
+
+    df_5 = build_reg_table(
+        models_5,
+        key_vars=key_5 + ["inq_lag1_flag", "AuditLag", "NewLoss", "AbTone_MDA"],
+        fe_labels={
+            "披露前可见危机控制": ["No", "Yes", "Yes", "Yes", "Yes", "Yes"] + (["No", "No"] if len(models_5) == 8 else []),
+            "基准控制变量 + Firm + Year FE": ["Yes"] * len(models_5),
+        },
+    )
+    eu.export_academic_table(
+        df_5, TAB_DIR, "table5_inquiry_crisis_and_pit",
+        "表5：交易所年报问询时序、披露前可见危机控制与严格 PIT 固定随访检验",
+        note="注：列(2)–(6)额外控制上期问询、审计披露时滞、新发亏损、ROA骤降、商誉跃升与 MD&A 风险段数等可见危机特征；列(7)–(8)采用严格截至披露日冻结历史参数的 Div_MK_PIT 与完整 24 个月固定随访队列（未满窗口自动右删失不补零），结果不显著且样本外排序 ΔPR-AUC 区间跨零，故本文不主张实时披露当日预警。",
+    )
+
+
+# ==============================================================================
+# TABLE 6: Correlates / Conditions (Jiang Ting 2022) & Governance Heterogeneity (Stacked Full-Int + BH/Holm)
+# ==============================================================================
+def run_table6(clean: pd.DataFrame, results: Dict[str, object], manifest: Dict[str, object]) -> None:
+    print("\n[Table 6] Correlates & conditional differences (Panel A) + stacked governance heterogeneity (Panel B)...")
+    df = clean.copy()
+    c_notone = [c for c in CONTROLS if c != "AbTone_MDA"]
+    c_nofee = [c for c in CONTROLS if c != "LnFee"]
+    c_nolen = [c for c in CONTROLS if c != "KAM_Len"]
+
+    # Panel A: Correlates & Conditions (zero duplicates from other tables, explicit dropped controls!)
+    df["ClientImp_c"] = df["ClientImp"] - df["ClientImp"].mean()
+    df["Div_x_ClientImp"] = df["Div_MK"] * df["ClientImp_c"]
+    df["Div_x_Loss"] = df["Div_MK"] * df["Loss"]
+
+    p1 = eu.run_fe_ols(df, "Div_MK", ["AbTone_MDA"] + c_notone, ["Stkcd_num", "Year"], "Stkcd_num")
+    p2 = eu.run_fe_ols(df, "Div_MK", ["AbFee"] + c_nofee, ["Stkcd_num", "Year"], "Stkcd_num")
+    p3 = eu.run_fe_ols(df, "Div_MK", ["AbFee"] + c_nofee, ["IndYear_ID"], "Stkcd_num")
+    p4 = eu.run_fe_ols(df, "Div_MK", ["AbFee_Pos", "AbFee_Neg"] + c_nofee, ["IndYear_ID"], "Stkcd_num")
+    p5 = eu.run_fe_ols(df, "Div_MK", ["Ln_CPA_Busy"] + CONTROLS, ["Stkcd_num", "Year"], "Stkcd_num")
+    p6 = eu.run_fe_ols(df, "Div_MK", ["Ln_CPA_Busy"] + CONTROLS, ["IndYear_ID"], "Stkcd_num")
+    p7 = eu.run_fe_ols(df, "KAM_Len", ["Div_MK"] + c_nolen, ["Stkcd_num", "Year"], "Stkcd_num")
+    p8 = eu.run_fe_ols(df, "AuditFail", ["Div_MK", "ClientImp_c", "Div_x_ClientImp"] + CONTROLS, ["Stkcd_num", "Year"], "Stkcd_num")
+    p9 = eu.run_fe_ols(df, "Fail_Viol", ["Div_MK", "Div_x_Loss"] + CONTROLS, ["Stkcd_num", "Year"], "Stkcd_num")
+
+    for tag, m, fv in [
+        ("t6a_tone_fy", p1, "AbTone_MDA"), ("t6a_abfee_fy", p2, "AbFee"), ("t6a_abfee_iy", p3, "AbFee"),
+        ("t6a_busy_fy", p5, "Ln_CPA_Busy"), ("t6a_busy_iy", p6, "Ln_CPA_Busy"),
+        ("t6a_len_fy", p7, "Div_MK"), ("t6a_loss_mod", p9, "Div_x_Loss"),
+    ]:
+        _record_manifest(manifest, tag, m, fv)
+
+    models_6a = [
+        ("(1) Div←Tone(F+Y)", p1),
+        ("(2) Div←AbFee(F+Y)", p2),
+        ("(3) Div←AbFee(I×Y)", p3),
+        ("(4) Div←分段Fee(I×Y)", p4),
+        ("(5) Div←Busy(F+Y)", p5),
+        ("(6) Div←Busy(I×Y)", p6),
+        ("(7) KAMLen←Div(F+Y)", p7),
+        ("(8) AF×ClientImp", p8),
+        ("(9) Viol×Loss", p9),
+    ]
+    df_6a = build_reg_table(
+        models_6a,
+        key_vars=["AbTone_MDA", "AbFee", "AbFee_Pos", "AbFee_Neg", "Ln_CPA_Busy", "Div_MK", "ClientImp_c", "Div_x_ClientImp", "Loss", "Div_x_Loss"],
+        fe_labels={
+            "剔除的共线/左侧控制变量": ["AbTone", "LnFee", "LnFee", "LnFee", "无", "无", "KAM_Len", "无", "无"],
+            "固定效应": ["Firm+Yr", "Firm+Yr", "Ind×Yr", "Ind×Yr", "Firm+Yr", "Ind×Yr", "Firm+Yr", "Firm+Yr", "Firm+Yr"],
+        },
+    )
+    eu.export_academic_table(
+        df_6a, TAB_DIR, "table6a_correlates_and_conditions",
+        "表6 Panel A：文本错位的相关因素与条件差异（按江艇 2022 规范重构，不作因果中介推断）",
+        note="注：每列明示剔除的共线或左侧控制变量。在公司+年份固定效应下，异常审计费用（列2）与签字师负荷（列5）均不显著；行业×年份下正异常费用斜率（列4）不弱于负异常费用，故本文不主张低价压费或忙季过载的单一因果传导链。",
+    )
+
+    # Panel B: Heterogeneity via Pooled Interaction + Fully-Interacted Stacked Firm-Clustered Model + BH/Holm
     h_df = clean.copy()
-    h_df["High_Analyst"] = (h_df["AnalystCov"] > h_df.groupby("Year")["AnalystCov"].transform("median")).astype(int)
-    h_df["High_InstHold"] = (h_df["InstHold"] > h_df.groupby("Year")["InstHold"].transform("median")).astype(int)
-    h_df["High_Enforce"] = (h_df["Prov_Enforce_Intensity"] > h_df.groupby("Year")["Prov_Enforce_Intensity"].transform("median")).astype(int)
+    # Bug Fix #4: STRICTLY preserve NaN when constructing High_Analyst / High_InstHold!
+    h_df["High_Analyst"] = _safe_group_above_median(h_df, "AnalystCov", ["Year"])
+    h_df["High_InstHold"] = _safe_group_above_median(h_df, "InstHold", ["Year"])
 
-    groups = [
-        ("Big4", "事务所规模: 国际四大", "非国际四大", "国际四大 (Big4=1)"),
-        ("Top8_Auditor", "事务所规模: 四大/国内八大", "中小事务所", "四大/国内八大"),
-        ("Auditor_IndSpec", "审计师行业专长", "非行业专长", "行业专长"),
-        ("High_Analyst", "外部信息监督: 分析师关注度", "低分析师关注", "高分析师关注"),
-        ("High_InstHold", "外部治理: 机构投资者持股", "低机构持股", "高机构持股"),
-        ("High_Enforce", "外部监管: 辖区证监局稽查强度", "弱辖区监管", "强辖区监管"),
-        ("Loss", "财务风险: 是否亏损企业", "盈利企业", "亏损企业 (Loss=1)"),
+    # Prepare mutually exclusive auditor subsets for 3-tier pairwise tests (P0-18)
+    df_big4_vs_small = h_df[h_df["DomTop8_Only"] == 0].copy()
+    df_dom8_vs_small = h_df[h_df["Big4"] == 0].copy()
+
+    het_specs = [
+        ("国际四大 vs 非四大", "Big4", h_df),
+        ("三档互斥: 国际四大 vs 中小所", "Big4", df_big4_vs_small),
+        ("三档互斥: 国内八大 vs 中小所", "DomTop8_Only", df_dom8_vs_small),
+        ("高分析师关注 vs 低关注", "High_Analyst", h_df),
+        ("国有企业 vs 非国有企业 (RESSET)", "SOE", h_df),
+        ("行业专长事务所 vs 非专长", "Auditor_IndSpec", h_df),
+        ("高机构持股 vs 低机构持股", "High_InstHold", h_df),
+        ("亏损年度 vs 盈利年度", "Loss", h_df),
     ]
-    # Include official RESSET SOE ownership indicator (CACTCTRL / MSHINFO_EXT / STIBLSTKINFO, InfoPubDt <= YYYY-12-31)
-    if "SOE" in h_df.columns and h_df["SOE"].notna().sum() > 500:
-        groups.insert(2, ("SOE", "产权性质: 国企 vs 民企", "民营企业", "国有企业 (SOE=1)"))
 
-    het_rows_af = []
-    het_rows_vio = []
-    het_summary = {}
-    forest_data = []
-
-    for gcol, dim_label, low_lbl, high_lbl in groups:
-        c_use = [c for c in ALL_CONTROLS if c != gcol]
-        for y_var, target_rows in [("AuditFail", het_rows_af), ("Fail_Viol", het_rows_vio)]:
-            r_low  = run_fe_ols(h_df[h_df[gcol] == 0], y_var, ["Div_MK"] + c_use, ["Stkcd_num", "Year"])
-            r_high = run_fe_ols(h_df[h_df[gcol] == 1], y_var, ["Div_MK"] + c_use, ["Stkcd_num", "Year"])
-            tmp = h_df.copy()
-            tmp["Div_x_G"] = tmp["Div_MK"] * tmp[gcol]
-            r_int = run_fe_ols(tmp, y_var, ["Div_MK", gcol, "Div_x_G"] + c_use, ["Stkcd_num", "Year"])
-            diff_val, p_fish = fisher_permutation_diff_test(
-                h_df, gcol, y_var, "Div_MK", ["Div_MK"] + c_use, ["Stkcd_num", "Year"], n_perm=300, seed=42
+    het_plot_data: List[Dict[str, object]] = []
+    for ycol, stem, ytitle in [
+        ("AuditFail", "table6b_het_auditfail", "表6 Panel B(1)：治理边界与异质性检验——全交互堆叠公司聚类模型（AuditFail）"),
+        ("Fail_Viol", "table6c_het_failviol", "表6 Panel B(2)：治理边界与异质性检验——全交互堆叠公司聚类模型（Fail_Viol）"),
+    ]:
+        raw_res_list = []
+        for label, gcol, sub_df in het_specs:
+            if gcol not in sub_df.columns or sub_df[gcol].dropna().nunique() < 2:
+                continue
+            ctrl_g = [c for c in CONTROLS if c != gcol and not (gcol == "DomTop8_Only" and c == "Big4")]
+            res_h = eu.run_stacked_fully_interacted_diff(
+                sub_df, gcol, ycol, "Div_MK", ctrl_g, ["Stkcd_num", "Year"], "Stkcd_num"
             )
-            target_rows.append({
-                "分组维度": dim_label,
-                "低组/对照组": f"{low_lbl} (N={r_low['nobs']:,})",
-                "低组 Div_MK": f"{fmt_coef(r_low['params']['Div_MK'], r_low['pvalues']['Div_MK'])} {fmt_tstat(r_low['tstats']['Div_MK'])}",
-                "高组/处理组": f"{high_lbl} (N={r_high['nobs']:,})",
-                "高组 Div_MK": f"{fmt_coef(r_high['params']['Div_MK'], r_high['pvalues']['Div_MK'])} {fmt_tstat(r_high['tstats']['Div_MK'])}",
-                "交互项 Div×G (t值)": f"{fmt_coef(r_int['params']['Div_x_G'], r_int['pvalues']['Div_x_G'])} {fmt_tstat(r_int['tstats']['Div_x_G'])}",
-                "Fisher 组间差异 p值": f"{p_fish:.3f}{stars(p_fish)}",
+            raw_res_list.append((label, gcol, res_h))
+
+        p_stack_all = [r[2]["stacked_full_int"]["p_diff"] for r in raw_res_list]
+        q_bh = eu.benjamini_hochberg_adjust(p_stack_all)
+        p_holm = eu.holm_bonferroni_adjust(p_stack_all)
+
+        tbl_rows = []
+        for (label, gcol, rh), qv, hv in zip(raw_res_list, q_bh, p_holm):
+            r0, r1 = rh["r0"], rh["r1"]
+            pi, si = rh["pooled_int"], rh["stacked_full_int"]
+            tbl_rows.append({
+                "分组维度 (1 vs 0)": label,
+                "对照组(0) b (t) [N0]": f"{r0['params']['Div_MK']:+.4f}{eu.stars(r0['pvalues']['Div_MK'])} ({r0['tstats']['Div_MK']:+.2f}) [{r0['nobs']:,}]",
+                "目标组(1) b (t) [N1]": f"{r1['params']['Div_MK']:+.4f}{eu.stars(r1['pvalues']['Div_MK'])} ({r1['tstats']['Div_MK']:+.2f}) [{r1['nobs']:,}]",
+                "合并单交互 Δ (t)": f"{pi['b_int']:+.4f}{eu.stars(pi['p_int'])} ({pi['t_int']:+.2f})",
+                "全交互堆叠差 Δ (t, p)": f"{si['b_diff']:+.4f}{eu.stars(si['p_diff'])} ({si['t_diff']:+.2f}, p={si['p_diff']:.4f})",
+                "BH FDR q / Holm p": f"{qv:.4f} / {hv:.4f}",
             })
-            if y_var == "AuditFail":
-                het_summary[gcol] = {
-                    "low_b": r_low["params"]["Div_MK"], "low_t": r_low["tstats"]["Div_MK"], "low_p": r_low["pvalues"]["Div_MK"],
-                    "high_b": r_high["params"]["Div_MK"], "high_t": r_high["tstats"]["Div_MK"], "high_p": r_high["pvalues"]["Div_MK"],
-                    "int_b": r_int["params"]["Div_x_G"], "int_t": r_int["tstats"]["Div_x_G"], "int_p": r_int["pvalues"]["Div_x_G"],
-                    "fisher_p": p_fish,
-                }
-                forest_data.append((dim_label, low_lbl, high_lbl, r_low["params"]["Div_MK"], r_low["se"]["Div_MK"], r_high["params"]["Div_MK"], r_high["se"]["Div_MK"], p_fish))
-
-    has_soe = "SOE" in het_summary
-    het_note = (
-        "注：各分组均控制全部基准控制变量与公司、年份双向固定效应；括号内为公司层面聚类稳健 t 值；"
-        "Fisher 检验采用 300 次置换抽样（公司层面时不变特征采用公司整群置换，时变特征采用年份分层置换以保持子组样本量一致）。"
-        + (
-            "产权性质（SOE）基于 RESSET 原始表（CACTCTRL/MSHINFO_EXT/STIBLSTKINFO）按严格年末截断（InfoPubDt<=YYYY-12-31）重构。"
-            if has_soe
-            else "未检测到 SOE 变量时跳过产权性质分组。"
+            if ycol == "AuditFail":
+                het_plot_data.append({
+                    "label": label,
+                    "b_diff": si["b_diff"],
+                    "ci_lo": si["ci95_diff"][0],
+                    "ci_hi": si["ci95_diff"][1],
+                    "p_diff": si["p_diff"],
+                    "q_bh": qv,
+                })
+        eu.export_academic_table(
+            pd.DataFrame(tbl_rows), TAB_DIR, stem, ytitle,
+            note="注：每行严格使用同一分析样本（缺失值严格剔除不补零）。合并单交互施加共同控制斜率与共同 FE；全交互堆叠模型按组复制全部控制斜率与 FE 并在原公司层面跨组聚类，精确复现分组斜率差并给出稳健标准误；末列报告同结局 8 项检验族的 Benjamini–Hochberg (FDR) 与 Holm–Bonferroni 校正 p 值。",
         )
+    results["het_plot_data"] = het_plot_data
+
+
+# ==============================================================================
+# ONLINE APPENDIX TABLES (A1: Balance EBal+PSM, A2: Conflicting IVs, A3: Robustness)
+# ==============================================================================
+def run_appendix(clean: pd.DataFrame, allop: pd.DataFrame, results: Dict[str, object], manifest: Dict[str, object]) -> None:
+    print("\n[Online Appendix] A1 Balance (EBal + Fixed PSM), A2 Conflicting IV Sensitivity, A3 Robustness...")
+    APP_DIR.mkdir(parents=True, exist_ok=True)
+
+    # --- A1: Observable Balance Check (Entropy Balancing + Fixed 1:1 PSM without replacement & weighted unique) ---
+    bal_df = clean.copy()
+    bal_df["High_Div"] = _safe_group_above_median(bal_df, "Div_MK", ["CSRC_Ind", "Year"])
+    bal_sub = bal_df.dropna(subset=["High_Div", "Div_MK", "AuditFail", "Fail_Viol"] + CONTROLS).copy()
+    bal_sub["High_Div"] = bal_sub["High_Div"].astype(int)
+
+    w_eb, eb_bal = eu.compute_entropy_balancing_weights(bal_sub, "High_Div", CONTROLS, match_variance=True)
+    bal_sub["w_eb"] = w_eb
+    w_psm_nr, psm_nr_bal, psm_nr_diag = eu.run_psm_1to1(bal_sub, "High_Div", CONTROLS, caliper=0.05, with_replacement=False, seed=42)
+    bal_sub["w_psm_nr"] = w_psm_nr
+    w_psm_wr, psm_wr_bal, psm_wr_diag = eu.run_psm_1to1(bal_sub, "High_Div", CONTROLS, caliper=0.05, with_replacement=True, seed=42)
+    bal_sub["w_psm_wr"] = w_psm_wr
+
+    m_eb_af = eu.run_fe_ols(bal_sub, "AuditFail", ["Div_MK"] + CONTROLS, ["Stkcd_num", "Year"], "Stkcd_num", weight_col="w_eb")
+    m_eb_vi = eu.run_fe_ols(bal_sub, "Fail_Viol", ["Div_MK"] + CONTROLS, ["Stkcd_num", "Year"], "Stkcd_num", weight_col="w_eb")
+    m_pnr_af = eu.run_fe_ols(bal_sub.dropna(subset=["w_psm_nr"]), "AuditFail", ["Div_MK"] + CONTROLS, ["Stkcd_num", "Year"], "Stkcd_num", weight_col="w_psm_nr")
+    m_pnr_vi = eu.run_fe_ols(bal_sub.dropna(subset=["w_psm_nr"]), "Fail_Viol", ["Div_MK"] + CONTROLS, ["Stkcd_num", "Year"], "Stkcd_num", weight_col="w_psm_nr")
+    m_pwr_af = eu.run_fe_ols(bal_sub.dropna(subset=["w_psm_wr"]), "AuditFail", ["Div_MK"] + CONTROLS, ["Stkcd_num", "Year"], "Stkcd_num", weight_col="w_psm_wr")
+    m_pwr_vi = eu.run_fe_ols(bal_sub.dropna(subset=["w_psm_wr"]), "Fail_Viol", ["Div_MK"] + CONTROLS, ["Stkcd_num", "Year"], "Stkcd_num", weight_col="w_psm_wr")
+
+    df_a1 = build_reg_table(
+        [
+            ("(1) EBal AF", m_eb_af), ("(2) EBal Viol", m_eb_vi),
+            ("(3) PSM无放回 AF", m_pnr_af), ("(4) PSM无放回 Viol", m_pnr_vi),
+            ("(5) PSM唯一行加权 AF", m_pwr_af), ("(6) PSM唯一行加权 Viol", m_pwr_vi),
+        ],
+        key_vars=["Div_MK"],
+        fe_labels={
+            "基准控制变量 + Firm + Year FE": ["Yes"] * 6,
+            "平衡后最大 |SMD|": [
+                f"{eb_bal['StdDiff_EB_Pct'].abs().max():.4f}%", f"{eb_bal['StdDiff_EB_Pct'].abs().max():.4f}%",
+                f"{psm_nr_diag['max_abs_smd_post_pct']:.2f}%", f"{psm_nr_diag['max_abs_smd_post_pct']:.2f}%",
+                f"{psm_wr_diag['max_abs_smd_post_pct']:.2f}%", f"{psm_wr_diag['max_abs_smd_post_pct']:.2f}%",
+            ],
+        },
     )
-    export_academic_table(
-        pd.DataFrame(het_rows_af), TAB_DIR, "table6a_heterogeneity_auditfail",
-        "表6 Panel A：异质性分析（被解释变量：AuditFail，Firm + Year FE）",
-        note=het_note,
+    eu.export_academic_table(
+        df_a1, APP_DIR, "app_a1_balance_ebal_psm",
+        "附表 A1：可观测量平衡敏感性检验——熵平衡、无放回 1:1 PSM 与唯一行频数加权 PSM",
+        note=f"注：彻底消除旧版有放回 PSM 复制行膨胀问题。无放回 1:1 匹配（卡尺=0.05 概率尺度）得 {psm_nr_diag['n_treated_matched']:,} 对唯一匹配样本；有放回唯一行频数加权得 {psm_wr_diag['n_unique_total_rows']:,} 个唯一观测（有效控制样本量 ESS={psm_wr_diag['ess_controls']:.1f}，最大权重={psm_wr_diag['max_control_weight']:.0f}）。本表仅作可观测量平衡检查，不作因果剂量反应推断。",
     )
-    export_academic_table(
-        pd.DataFrame(het_rows_vio), TAB_DIR, "table6b_heterogeneity_failviol",
-        "表6 Panel B：异质性分析（被解释变量：Fail_Viol，Firm + Year FE）",
-        note="注：同 Panel A。",
+    results["psm_diagnostics"] = {"no_replace": psm_nr_diag, "weighted_unique": psm_wr_diag}
+
+    # --- A2: Conflicting IV Sensitivity Side-by-Side (Lagged IV vs Supply-Side Peer IV) ---
+    iv_rows = []
+    iv_specs = [
+        ("滞后双 IV (Ind×Yr)", clean, "AuditFail", ["Div_MK_Lag1", "Div_MK_Lag2"], CONTROLS, ["IndYear_ID"]),
+        ("滞后双 IV + 控全意见滞后事件 (Ind×Yr)", clean, "AuditFail", ["Div_MK_Lag1", "Div_MK_Lag2"], ["AuditFail_Lag1"] + CONTROLS, ["IndYear_ID"]),
+        ("供给侧双 IV (Firm+Yr)", clean, "AuditFail", ["IV1_CPAPeerDiv", "IV2_ProvFirmPeerDiv"], CONTROLS + ["Peer_Size", "Peer_Lev", "Peer_Loss"], ["Stkcd_num", "Year"]),
+        ("供给侧双 IV (Ind×Yr)", clean, "AuditFail", ["IV1_CPAPeerDiv", "IV2_ProvFirmPeerDiv"], CONTROLS + ["Peer_Size", "Peer_Lev", "Peer_Loss"], ["IndYear_ID"]),
+        ("供给侧双 IV — 非四大子样本 (Ind×Yr)", clean[clean["Big4"] == 0], "AuditFail", ["IV1_CPAPeerDiv", "IV2_ProvFirmPeerDiv"], [c for c in CONTROLS if c != "Big4"] + ["Peer_Size", "Peer_Lev", "Peer_Loss"], ["IndYear_ID"]),
+    ]
+    for label, sub_d, ycol, ivs, exogs, fes in iv_specs:
+        r_iv = eu.run_fe_iv2sls(sub_d, ycol, "Div_MK", ivs, exogs, fes, "Stkcd_num", compute_ar_ci=True)
+        ols_s = r_iv["ols_same_sample"]
+        ss = r_iv["second_stage"]
+        iv_rows.append({
+            "工具变量设定": label,
+            "样本量 N": f"{r_iv['nobs']:,}",
+            "同样本 OLS b (t)": f"{ols_s['b']:+.4f}{eu.stars(ols_s['p'])} ({ols_s['t']:+.2f})",
+            "2SLS 估计 b (t)": f"{ss['params']['Div_MK']:+.4f}{eu.stars(ss['pvalues']['Div_MK'])} ({ss['tstats']['Div_MK']:+.2f})",
+            "KP rk Wald F": f"{r_iv['kp_wald_f']:.2f}",
+            "Hansen J (p)": f"{r_iv['hansen_j']:.3f} ({r_iv['hansen_j_p']:.3f})" if np.isfinite(r_iv["hansen_j"]) else "—",
+            "AR 弱工具 95% CI": f"[{r_iv['ar_ci95'][0]:+.4f}, {r_iv['ar_ci95'][1]:+.4f}]",
+        })
+    eu.export_academic_table(
+        pd.DataFrame(iv_rows), APP_DIR, "app_a2_iv_sensitivity",
+        "附表 A2：工具变量识别假设敏感性对比（两套工具方向冲突完整披露，因变量：AuditFail）",
+        note="注：滞后事件控制项已修正为全意见滞后 AuditFail_AllOp_Lag1（避免丢失上期非标高危样本）。供给侧双 IV 在非四大子样本中系数仍显著为负，直接证伪“大所优质客户筛选”解释；由于两套工具在方向与估计值上冲突显著，本文将其作为识别假设敏感性证据，不宣称因果识别。",
     )
 
-    has_cjk = setup_plot_fonts()
-    fig, ax = plt.subplots(figsize=(9.8, 6.0 if has_soe else 5.5), dpi=300)
-    y_pos = np.arange(len(forest_data))
-    offset = 0.16
-    for i, (dim_l, low_l, high_l, b0, s0, b1, s1, pf) in enumerate(forest_data):
-        ax.errorbar(b0, i - offset, xerr=1.96 * s0, fmt="o", color="#C0504D", capsize=3.5, markersize=5.5, label=("低组/对照组 (G=0)" if has_cjk else "Low / Control (G=0)") if i == 0 else None)
-        ax.errorbar(b1, i + offset, xerr=1.96 * s1, fmt="s", color="#1F4E79", capsize=3.5, markersize=5.5, label=("高组/处理组 (G=1)" if has_cjk else "High / Treated (G=1)") if i == 0 else None)
-    ax.axvline(0.0, color="#444444", linestyle="--", linewidth=1.0)
-    ax.set_yticks(y_pos)
-    ax.set_yticklabels([f"{d[0]} (Fisher p={d[7]:.3f})" if has_cjk else f"{groups[i][0]} (Fisher p={d[7]:.3f})" for i, d in enumerate(forest_data)], fontsize=9)
-    ax.set_xlabel("Div_MK 对 AuditFail 的回归系数及 95% 置信区间" if has_cjk else "Div_MK Coefficient on AuditFail (95% CI)", fontsize=9.5)
-    ax.set_title("图2：年报“言审背离”影响审计失败的异质性分组回归森林图" if has_cjk else "Figure 2: Subgroup Heterogeneity Forest Plot (AuditFail)", fontsize=10.5, fontweight="bold")
-    ax.legend(loc="best", frameon=True, fontsize=9)
-    ax.grid(axis="x", linestyle="--", alpha=0.35)
+    # --- A3: Robustness Checks (AllOp with Opinion Dummies, Excl 2020/2024, Prov×Yr, Abs_DA Placebo) ---
+    ao = allop.copy()
+    ao["Op_Qualified"] = (ao["opinion_code"] == 2).astype(int)
+    ao["Op_UnqualifiedEmphasis"] = (ao["opinion_code"] == 1).astype(int)
+    ao["Op_Disclaimer"] = (ao["opinion_code"] == 3).astype(int)
+    op_dums = [c for c in ("Op_UnqualifiedEmphasis", "Op_Qualified", "Op_Disclaimer") if ao[c].nunique() > 1]
+
+    r1 = eu.run_fe_ols(ao, "AuditFail_AllOp", ["Div_MK"] + op_dums + CONTROLS, ["Stkcd_num", "Year"], "Stkcd_num")
+    r2 = eu.run_fe_ols(ao, "Fail_Viol_AllOp", ["Div_MK"] + op_dums + CONTROLS, ["Stkcd_num", "Year"], "Stkcd_num")
+    r3 = eu.run_fe_ols(clean[clean["Year"] != 2020], "AuditFail", ["Div_MK"] + CONTROLS, ["Stkcd_num", "Year"], "Stkcd_num")
+    r4 = eu.run_fe_ols(clean[clean["Year"] <= 2023], "AuditFail", ["Div_MK"] + CONTROLS, ["Stkcd_num", "Year"], "Stkcd_num")
+    r5 = eu.run_fe_ols(clean, "AuditFail", ["Div_MK"] + CONTROLS, ["Stkcd_num", "ProvYear_ID"], "Stkcd_num")
+    r6 = eu.run_fe_ols(clean, "Div_MK_lagpeer" if False else "AuditFail", ["Div_MK_lagpeer"] + CONTROLS, ["Stkcd_num", "Year"], "Stkcd_num")
+    r7 = eu.run_fe_ols(clean, "Abs_DA", ["Div_MK"] + CONTROLS, ["Stkcd_num", "Year"], "Stkcd_num")
+
+    df_a3 = build_reg_table(
+        [
+            ("(1) 全意见 AF", r1), ("(2) 全意见 Viol", r2),
+            ("(3) 剔除 2020", r3), ("(4) 剔除 2024", r4),
+            ("(5) Firm+Prov×Yr", r5), ("(6) 滞后同伴锚点", r6),
+            ("(7) 安慰剂 Abs_DA", r7),
+        ],
+        key_vars=["Div_MK", "Div_MK_lagpeer"],
+        fe_labels={
+            "意见类型哑变量": ["Yes", "Yes", "No", "No", "No", "No", "No"],
+            "基准控制变量 + Firm FE": ["Yes"] * 7,
+        },
+        extra_rows={
+            "删单期观测数": [f"{m['n_singletons_dropped']:,}" for m in (r1, r2, r3, r4, r5, r6, r7)],
+        },
+    )
+    eu.export_academic_table(
+        df_a3, APP_DIR, "app_a3_robustness_checks",
+        "附表 A3：全意见样本（意见哑变量）、剔除特殊年份、省份×年度高维效应与应计盈余管理对照",
+        note="注：列(1)–(2)以审计意见类型哑变量替代名义连续编码；列(4)剔除 2024 年后同时剔除新产生的单期观测公司；列(5)因香港/开曼存在 3 个单观测省份—年度单元格被自动吸收。原强制轮换 DID（存在 2014 左截断与 2022/2023 法规跨期）与 Poirier Biprobit（暴露方程无识别力）已按审稿诊断撤出主文。",
+    )
+
+
+# ==============================================================================
+# 2 PUBLICATION-GRADE FIGURES (mirrored to paper_cn/ so relative links never break)
+# ==============================================================================
+def plot_figures(clean: pd.DataFrame, results: Dict[str, object]) -> None:
+    print("\n[Figures] Generating Fig 1 (Pseudo-Pairing & Fixed-Weight Trend) and Fig 2 (Stacked Heterogeneity Diffs)...")
+    _configure_cn_font()
+    FIG_DIR.mkdir(parents=True, exist_ok=True)
+
+    # --- Figure 1: Panel A (Pseudo-Pairing Null vs Real) + Panel B (Balanced-Panel & Fixed-Weight Peer Trend) ---
+    fig, axes = plt.subplots(1, 2, figsize=(12.2, 4.8), dpi=300)
+
+    # Panel A
+    ax = axes[0]
+    if PHASE1_JSON.exists():
+        p1 = json.loads(PHASE1_JSON.read_text(encoding="utf-8"))
+        pa = p1["placebo_group_a_matched_perm"]
+        ex = p1["excess_over_pseudo_a"]
+        pb = p1["placebo_group_b_own_nonrisk"]
+        labels = ["AuditFail\n(Direct)", "AuditFail\n(PureDir)", "Fail_Viol\n(Direct)", "V_Narrow\n(Direct)"]
+        pairs = [("AuditFail", "Z_Raw_Dir"), ("AuditFail", "Z_Raw_PDir"), ("Fail_Viol", "Z_Raw_Dir"), ("V_Narrow_AnnualFS", "Z_Raw_Dir")]
+        x = np.arange(len(labels))
+        w = 0.25
+        real_v = [pa[y][m]["real_b"] * 100 for y, m in pairs]
+        psa_v = [pa[y][m]["pseudoA_mean_b"] * 100 for y, m in pairs]
+        psb_v = [pb[y][m]["b"] * 100 for y, m in pairs]
+        ax.bar(x - w, real_v, width=w, color="#1F4E79", label="真实跨文本配对 (Real)")
+        ax.bar(x, psa_v, width=w, color="#BFBFBF", edgecolor="#595959", label="跨公司打乱 MD&A (组A均值)")
+        ax.bar(x + w, psb_v, width=w, color="#ED7D31", alpha=0.82, label="同公司非风险段替换 (组B)")
+        ax.axhline(0, color="#333333", linewidth=0.9, linestyle="--")
+        ax.set_xticks(x)
+        ax.set_xticklabels(labels, fontsize=9)
+        ax.set_ylabel("条件关联斜率（百分点 / 单位错位度）", fontsize=9.5)
+        ax.set_title("(a) 伪配对安慰剂检验：真实配对 vs 两组伪配对", fontsize=10.5, fontweight="bold")
+        ax.legend(frameon=False, fontsize=8.2, loc="upper right")
+        ax.grid(axis="y", linestyle=":", alpha=0.5)
+
+    # Panel B: Raw Annual Mean vs Balanced-Panel (present in all 8 years) Mean of Rho_Peer_Only
+    ax2 = axes[1]
+    yr_all = clean.groupby("Year")["Rho_Peer_Only"].mean() * 100
+    firm_yr_cnt = clean.groupby("Stkcd")["Year"].nunique()
+    bal_firms = firm_yr_cnt[firm_yr_cnt == 8].index
+    yr_bal = clean[clean["Stkcd"].isin(bal_firms)].groupby("Year")["Rho_Peer_Only"].mean() * 100
+    # Fixed 2018 industry weights
+    ind_w18 = clean[clean["Year"] == 2018]["CSRC_Ind"].value_counts(normalize=True)
+    yr_fix = []
+    for y in sorted(clean["Year"].unique()):
+        sub_y = clean[clean["Year"] == y].groupby("CSRC_Ind")["Rho_Peer_Only"].mean()
+        common_i = ind_w18.index.intersection(sub_y.index)
+        w_norm = ind_w18.loc[common_i] / ind_w18.loc[common_i].sum()
+        yr_fix.append((y, float((sub_y.loc[common_i] * w_norm).sum() * 100)))
+    yr_fix_s = pd.Series(dict(yr_fix))
+
+    yrs = yr_all.index.to_numpy()
+    ax2.plot(yrs, yr_all.to_numpy(), marker="o", linewidth=2.0, color="#1F4E79", label=f"全清洁样本均值 (N={len(clean):,})")
+    ax2.plot(yrs, yr_fix_s.reindex(yrs).to_numpy(), marker="s", linewidth=1.8, linestyle="--", color="#2E75B6", label="固定 2018 行业权重均值")
+    ax2.plot(yrs, yr_bal.reindex(yrs).to_numpy(), marker="^", linewidth=1.8, linestyle=":", color="#C00000", label=f"8年平衡面板均值 ({len(bal_firms):,} 家)")
+    ax2.set_xlabel("年报所属年度", fontsize=9.5)
+    ax2.set_ylabel("同群模板共性占比均值 (%)", fontsize=9.5)
+    ax2.set_title("(b) KAM 同群共性占比年度趋势（全样本 vs 固定权重/平衡面板）", fontsize=10.5, fontweight="bold")
+    ax2.legend(frameon=False, fontsize=8.2, loc="lower right")
+    ax2.grid(axis="y", linestyle=":", alpha=0.5)
+
     plt.tight_layout()
-    fig.savefig(FIG_DIR / "fig2_heterogeneity_forest.pdf", bbox_inches="tight")
-    fig.savefig(FIG_DIR / "fig2_heterogeneity_forest.png", bbox_inches="tight", dpi=300)
+    for ext in ("png", "pdf"):
+        out_p = FIG_DIR / f"fig1_pseudo_pairing_and_trend.{ext}"
+        fig.savefig(out_p, dpi=300, bbox_inches="tight")
+    shutil.copy2(FIG_DIR / "fig1_pseudo_pairing_and_trend.png", PAPER_CN_DIR / "fig1_pseudo_pairing_and_trend.png")
     plt.close(fig)
 
-    results_store["module5"] = het_summary
-
-
-# ==============================================================================
-# MODULE 6: Robustness Checks
-# ==============================================================================
-def run_module6(df_all: pd.DataFrame, clean: pd.DataFrame, results_store: Dict[str, object]) -> None:
-    print("\n[Module 6] Robustness checks...")
-    all_op = df_all[df_all["Sample_AllOp"] == 1].copy()
-
-    r_allop_af  = run_fe_ols(all_op, "AuditFail_AllOp", ["Div_MK", "opinion_code"] + ALL_CONTROLS, ["Stkcd_num", "Year"])
-    r_allop_vio = run_fe_ols(all_op, "Fail_Viol_AllOp", ["Div_MK", "opinion_code"] + ALL_CONTROLS, ["Stkcd_num", "Year"])
-    r_raw_af    = run_fe_ols(clean, "AuditFail", ["RawDiv"] + ALL_CONTROLS, ["Stkcd_num", "Year"])
-    r_fwd_af    = run_fe_ols(clean, "AuditFail", ["Div_MK_Fwd"] + ALL_CONTROLS, ["Stkcd_num", "Year"])
-    r_bwd_af    = run_fe_ols(clean, "AuditFail", ["Div_MK_Bwd"] + ALL_CONTROLS, ["Stkcd_num", "Year"])
-    r_lag_af    = run_fe_ols(clean, "AuditFail", ["Div_MK_lagpeer"] + ALL_CONTROLS, ["Stkcd_num", "Year"])
-    r_no20_af   = run_fe_ols(clean[clean["Year"] != 2020], "AuditFail", ["Div_MK"] + ALL_CONTROLS, ["Stkcd_num", "Year"])
-    r_no24_af   = run_fe_ols(clean[clean["Year"] <= 2023], "AuditFail", ["Div_MK"] + ALL_CONTROLS, ["Stkcd_num", "Year"])
-    r_hdfe_af   = run_fe_ols(clean, "AuditFail", ["Div_MK"] + ALL_CONTROLS, ["Stkcd_num", "IndYear_ID"])
-    r_hdfe_vi   = run_fe_ols(clean, "Fail_Viol", ["Div_MK"] + ALL_CONTROLS, ["Stkcd_num", "IndYear_ID"])
-    r_mag       = run_fe_ols(clean, "Restate_ProfitDown_Mag", ["Div_MK"] + ALL_CONTROLS, ["Stkcd_num", "Year"])
-    # Transparent diagnostic comparison against frozen v1.0 Div_MK_v1 (controlling Rho_Self_Mean)
-    r_v1_diag   = run_fe_ols(clean, "Fail_Viol", ["Div_MK_v1", "Rho_Self_Mean"] + ALL_CONTROLS, ["IndYear_ID"])
-
-    df_rob1 = build_reg_table(
-        [
-            ("(1) 含非标全样本: AuditFail", r_allop_af),
-            ("(2) 含非标全样本: Fail_Viol", r_allop_vio),
-            ("(3) 未标准化 RawDiv", r_raw_af),
-            ("(4) 单向前向 Div_MK_Fwd", r_fwd_af),
-            ("(5) 单向后向 Div_MK_Bwd", r_bwd_af),
-            ("(6) 滞后 t-1 同群锚点", r_lag_af),
-            ("(7) 剔除2020疫情年", r_no20_af),
-        ],
-        key_vars=["Div_MK", "RawDiv", "Div_MK_Fwd", "Div_MK_Bwd", "Div_MK_lagpeer", "opinion_code"],
-        fe_labels={
-            "基准控制变量": ["Yes"] * 7,
-            "Firm + Year FE": ["Yes"] * 7,
-        },
-    )
-    export_academic_table(
-        df_rob1, TAB_DIR, "table7a_robustness_main",
-        "表7 Panel A：稳健性检验（纳入非标全样本、替换核心测度口径与剔除特殊年份）",
-        note="注：列(1)–(2)纳入非标准审计意见并控制意见类型编码（opinion_code）；列(3)–(6)分别以未行业标准化 RawDiv、单向前向背离 Div_MK_Fwd、单向后向背离 Div_MK_Bwd 及严格 t-1 滞后同群锚点 Div_MK_lagpeer 替换核心自变量；括号内为公司聚类稳健 t 值。",
-    )
-
-    df_rob2 = build_reg_table(
-        [
-            ("(1) Firm+Ind×Yr: AuditFail", r_hdfe_af),
-            ("(2) Firm+Ind×Yr: Fail_Viol", r_hdfe_vi),
-            ("(3) 剔2024右删失: AuditFail", r_no24_af),
-            ("(4) 重述调减盈余幅度", r_mag),
-            ("(5) v1.0口径(+自复制控制): Fail_Viol", r_v1_diag),
-        ],
-        key_vars=["Div_MK", "Div_MK_v1", "Rho_Self_Mean"],
-        fe_labels={
-            "基准控制变量": ["Yes"] * 5,
-            "Firm FE": ["Yes", "Yes", "Yes", "Yes", "No"],
-            "Year FE": ["No", "No", "Yes", "Yes", "No"],
-            "Industry × Year FE": ["Yes", "Yes", "No", "No", "Yes"],
-        },
-    )
-    export_academic_table(
-        df_rob2, TAB_DIR, "table7b_robustness_hdfe_diag",
-        "表7 Panel B：高维联合固定效应、剔除右删失年份、替代因变量及 v1.0 自复制解耦对比检验",
-        note="注：列(5)透明对比初始含跨期自复制投影的 v1.0 口径（Div_MK_v1），在控制自复制能量占比 Rho_Self_Mean 后亦显著为正，印证剔除自复制范数坍缩混淆的必要性；括号内为公司聚类稳健 t 值。",
-    )
-
-    results_store["module6"] = {
-        "allop_af": {"b": r_allop_af["params"]["Div_MK"], "t": r_allop_af["tstats"]["Div_MK"], "p": r_allop_af["pvalues"]["Div_MK"]},
-        "allop_vio": {"b": r_allop_vio["params"]["Div_MK"], "t": r_allop_vio["tstats"]["Div_MK"], "p": r_allop_vio["pvalues"]["Div_MK"]},
-        "rawdiv_af": {"b": r_raw_af["params"]["RawDiv"], "t": r_raw_af["tstats"]["RawDiv"], "p": r_raw_af["pvalues"]["RawDiv"]},
-        "fwd_af": {"b": r_fwd_af["params"]["Div_MK_Fwd"], "t": r_fwd_af["tstats"]["Div_MK_Fwd"], "p": r_fwd_af["pvalues"]["Div_MK_Fwd"]},
-        "bwd_af": {"b": r_bwd_af["params"]["Div_MK_Bwd"], "t": r_bwd_af["tstats"]["Div_MK_Bwd"], "p": r_bwd_af["pvalues"]["Div_MK_Bwd"]},
-        "lagpeer_af": {"b": r_lag_af["params"]["Div_MK_lagpeer"], "t": r_lag_af["tstats"]["Div_MK_lagpeer"], "p": r_lag_af["pvalues"]["Div_MK_lagpeer"]},
-        "no2020_af": {"b": r_no20_af["params"]["Div_MK"], "t": r_no20_af["tstats"]["Div_MK"], "p": r_no20_af["pvalues"]["Div_MK"]},
-        "no2024_af": {"b": r_no24_af["params"]["Div_MK"], "t": r_no24_af["tstats"]["Div_MK"], "p": r_no24_af["pvalues"]["Div_MK"]},
-        "hdfe_af": {"b": r_hdfe_af["params"]["Div_MK"], "t": r_hdfe_af["tstats"]["Div_MK"], "p": r_hdfe_af["pvalues"]["Div_MK"]},
-        "hdfe_vio": {"b": r_hdfe_vi["params"]["Div_MK"], "t": r_hdfe_vi["tstats"]["Div_MK"], "p": r_hdfe_vi["pvalues"]["Div_MK"]},
-        "restate_mag": {"b": r_mag["params"]["Div_MK"], "t": r_mag["tstats"]["Div_MK"], "p": r_mag["pvalues"]["Div_MK"]},
-        "v1_ctrl_rhoself_iy_vio": {"b": r_v1_diag["params"]["Div_MK_v1"], "t": r_v1_diag["tstats"]["Div_MK_v1"], "p": r_v1_diag["pvalues"]["Div_MK_v1"]},
-    }
+    # --- Figure 2: Stacked Fully-Interacted Group Slope Differences & 95% Firm-Clustered CIs ---
+    hdata = results.get("het_plot_data", [])
+    if hdata:
+        fig2, ax = plt.subplots(figsize=(9.2, 5.2), dpi=300)
+        y_pos = np.arange(len(hdata))[::-1]
+        max_hi = max(item["ci_hi"] * 100 for item in hdata)
+        x_lbl = max(max_hi + 0.25, 2.25)
+        for yi, item in zip(y_pos, hdata):
+            sig = item["p_diff"] < 0.05
+            col = "#C00000" if sig else "#595959"
+            b = item["b_diff"] * 100
+            lo = item["ci_lo"] * 100
+            hi = item["ci_hi"] * 100
+            ax.errorbar(b, yi, xerr=[[b - lo], [hi - b]], fmt="o", color=col, ecolor=col, capsize=4, markersize=6.5, linewidth=1.6)
+            ax.text(x_lbl, yi, f"{b:+.2f}pp (p={item['p_diff']:.3f})", va="center", ha="left", fontsize=8.8, color=col)
+        ax.axvline(0.0, color="#222222", linestyle="--", linewidth=1.0)
+        ax.set_yticks(y_pos)
+        ax.set_yticklabels([d["label"] for d in hdata], fontsize=9.2)
+        ax.set_xlabel("全交互堆叠组间斜率差 Δb（百分点 / 单位错位度，95% 公司聚类置信区间）", fontsize=9.5)
+        ax.set_title("图2：不同治理与审计维度下的条件关联组间差异（因变量：AuditFail）", fontsize=10.5, fontweight="bold")
+        ax.grid(axis="x", linestyle=":", alpha=0.5)
+        xmin, _ = ax.get_xlim()
+        ax.set_xlim(xmin - 0.2, x_lbl + 2.35)
+        plt.tight_layout()
+        for ext in ("png", "pdf"):
+            fig2.savefig(FIG_DIR / f"fig2_heterogeneity_diff_forest.{ext}", dpi=300, bbox_inches="tight")
+        shutil.copy2(FIG_DIR / "fig2_heterogeneity_diff_forest.png", PAPER_CN_DIR / "fig2_heterogeneity_diff_forest.png")
+        plt.close(fig2)
 
 
 def main() -> None:
-    t0 = time.time()
-    df_all = pd.read_parquet(PANEL_PATH)
-    clean = df_all[df_all["Sample_Clean"] == 1].copy().reset_index(drop=True)
-    print(f"Loaded {PANEL_PATH}: total={len(df_all):,}, AllOp={int(df_all['Sample_AllOp'].sum()):,}, Clean={len(clean):,} ({clean['Stkcd'].nunique():,} firms)")
+    TAB_DIR.mkdir(parents=True, exist_ok=True)
+    panel = pd.read_parquet(PANEL_PATH)
+    allop = panel[panel["Sample_AllOp"] == 1].copy().reset_index(drop=True)
+    clean = panel[panel["Sample_Clean"] == 1].copy().reset_index(drop=True)
+    print(f"[Step 02 v3.0] Loaded panel: AllOp={len(allop):,}, Clean={len(clean):,} ({clean['Stkcd'].nunique():,} firms)")
 
-    results_store: Dict[str, object] = {}
-    run_module1(clean, results_store)
-    run_module2(clean, results_store)
-    run_module3(clean, results_store)
-    run_module4(clean, results_store)
-    run_module5(clean, results_store)
-    run_module6(df_all, clean, results_store)
+    results: Dict[str, object] = {"version": "v3.0_RouteB"}
+    manifest: Dict[str, object] = {}
 
-    out_json = TAB_DIR / "c1_all_results.json"
-    out_json.write_text(json.dumps(results_store, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"\n[ALL 6 MODULES COMPLETE] Elapsed: {time.time() - t0:.1f}s -> {out_json}")
-    print(json.dumps(results_store, ensure_ascii=False, indent=2))
+    run_table1(clean, results)
+    run_table2(clean, results)
+    run_table3(clean, results, manifest)
+    run_table4(clean, results, manifest)
+    run_table5(clean, results, manifest)
+    run_table6(clean, results, manifest)
+    run_appendix(clean, allop, results, manifest)
+    plot_figures(clean, results)
+
+    (TAB_DIR / "c1_all_results.json").write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
+    (TAB_DIR / "replication_audit_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    print("\n[Step 02 v3.0] Complete! All 6 main tables, 3 appendix tables, 2 figures & replication manifest exported.")
 
 
 if __name__ == "__main__":

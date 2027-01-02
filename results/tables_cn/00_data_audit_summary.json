@@ -1,130 +1,29 @@
 {
+  "version": "v3.0_RouteB_ModalityCentered_Direct",
   "raw_rows": 35313,
   "sample_allop_rows": 33319,
   "sample_allop_firms": 5453,
   "sample_clean_rows": 32842,
   "sample_clean_firms": 5441,
-  "v2_embedding_decoupling": {
+  "embedding_v3": {
     "n_risk_mda_segs": 257555,
     "n_kam_items": 67869,
     "n_firm_years_computed": 34035,
-    "compute_seconds": 10.66
+    "centering_mode": "modality_specific_2018_2021",
+    "primary_metric": "Div_MK (Modality-Centered Direct Semantic Divergence)",
+    "compute_seconds": 25.86
   },
   "csrc_auditfirm_sanction_events_matched": 170,
-  "soe_ownership_alignment": {
+  "soe_alignment": {
     "loaded": true,
-    "source_file": "data/processed/resset_soe_panel_2017_2024.parquet",
-    "full_nonnull": 33495,
-    "full_coverage_pct": 94.85,
-    "full_soe1_pct": 27.66,
-    "source_counts": {
-      "CACTCTRL": 31098,
-      "STIBLSTKINFO": 2389,
-      "MISSING": 1818,
-      "MSHINFO_EXT_AC": 5,
-      "MSHINFO_EXT_TOP1": 3
-    },
-    "clean_nonnull": 32111,
-    "clean_coverage_pct": 97.77,
-    "clean_soe1_pct": 27.96
+    "full_nonnull": 33495
   },
-  "iv_and_spillover_reconstructed": {
+  "iv_and_spillover": {
     "iv1_ind_nonnull": 29789,
-    "iv1_major_nonnull": 22022,
     "iv2_pf_ind_nonnull": 31907,
-    "iv2_pf_major_nonnull": 29752,
     "spill_ind_matched": 25651,
     "spill_ind_pos": 6865,
-    "spill_major_matched": 18847,
-    "spill_major_pos": 4178,
     "cpa_busy_nonnull": 34324
   },
-  "year_inquiry_coverage_before_vs_after": {
-    "Inq_Curr_Flag_CRID": {
-      "2017": 0.1096,
-      "2018": 0.146,
-      "2019": 0.1457,
-      "2020": 0.077,
-      "2021": 0.0652,
-      "2022": 0.0652,
-      "2023": 0.0406,
-      "2024": 0.0002
-    },
-    "Inq_Curr_Flag": {
-      "2017": 0.1099,
-      "2018": 0.1485,
-      "2019": 0.1469,
-      "2020": 0.0773,
-      "2021": 0.0678,
-      "2022": 0.068,
-      "2023": 0.0595,
-      "2024": 0.0571
-    }
-  },
-  "year_rawdiv_v1_vs_v2": {
-    "RawDiv_v1": {
-      "2017": 0.9071,
-      "2018": 0.9562,
-      "2019": 0.9604,
-      "2020": 0.9591,
-      "2021": 0.9656,
-      "2022": 0.9722,
-      "2023": 0.973,
-      "2024": 0.9749
-    },
-    "RawDiv": {
-      "2017": 0.8588,
-      "2018": 0.8547,
-      "2019": 0.8561,
-      "2020": 0.8598,
-      "2021": 0.8603,
-      "2022": 0.8621,
-      "2023": 0.863,
-      "2024": 0.8367
-    },
-    "Rho_Self_Mean": {
-      "2017": 0.0,
-      "2018": 0.685,
-      "2019": 0.7077,
-      "2020": 0.6895,
-      "2021": 0.7223,
-      "2022": 0.785,
-      "2023": 0.8077,
-      "2024": 0.8526
-    },
-    "Rho_Peer_Only": {
-      "2017": 0.3787,
-      "2018": 0.3951,
-      "2019": 0.4028,
-      "2020": 0.4013,
-      "2021": 0.4078,
-      "2022": 0.4097,
-      "2023": 0.4213,
-      "2024": 0.4262
-    }
-  },
-  "clean_sample_corr_with_Div_MK_v2": {
-    "Div_MK": 1.0,
-    "Div_MK_Fwd": 0.8648,
-    "Div_MK_Bwd": 0.9542,
-    "Div_MK_Direct": 0.8835,
-    "Div_MK_v1": 0.4326,
-    "Rho_Self_Mean": -0.017,
-    "Rho_Peer_Only": 0.2319,
-    "IV1_CPAPeerDiv": 0.0676,
-    "IV2_ProvFirmPeerDiv": 0.0795,
-    "Div_MK_Lag1": 0.5082,
-    "AuditFail": 0.0095,
-    "Fail_Restate": -0.0029,
-    "Fail_Viol": 0.0108,
-    "Abs_DA": -0.0287,
-    "Inq_Curr_Flag": -0.0525,
-    "AbTone_MDA": 0.077,
-    "TFIDF_Sim": -0.1816,
-    "KAM_Len": -0.0661,
-    "LnFee": -0.0405,
-    "AbFee": -0.053,
-    "Ln_CPA_Busy": 0.0125
-  },
-  "missing_from_base_panel": []
+  "lag1_max_abs_diff_vs_shift": 0.0
 }

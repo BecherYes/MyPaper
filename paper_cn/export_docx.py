@@ -22,6 +22,7 @@ Zero third-party dependencies required (pure Python 3 standard library).
 
 from __future__ import annotations
 
+import argparse
 import re
 import struct
 import sys
@@ -1500,7 +1501,25 @@ def parse_md_table(lines: List[str], start: int) -> Tuple[List[List[str]], List[
     return rows, alignments, i
 
 
-def convert_markdown_to_docx(md_path: Path, out_docx: Path) -> Dict[str, int]:
+def _resolve_figure_path(base_dir: Path, rel_path: str) -> Path:
+    """Resolve Markdown image path cleanly across同目录相对路径 and results/figures_cn/."""
+    candidates = [
+        (base_dir / rel_path).resolve(),
+        (base_dir / Path(rel_path).name).resolve(),
+        (base_dir.parent / "results" / "figures_cn" / Path(rel_path).name).resolve(),
+    ]
+    for cand in candidates:
+        if cand.exists():
+            return cand
+    raise FileNotFoundError(f"Embedded figure not found in {[str(c) for c in candidates]}")
+
+
+def convert_markdown_to_docx(
+    md_path: Path,
+    out_docx: Path,
+    journal: str = "audit_econ",
+    check_only: bool = False,
+) -> Dict[str, object]:
     lines = md_path.read_text(encoding="utf-8").splitlines()
     base_dir = md_path.parent
 
@@ -1511,7 +1530,11 @@ def convert_markdown_to_docx(md_path: Path, out_docx: Path) -> Dict[str, int]:
     media_files: List[Tuple[str, Path]] = []
     img_counter = 0
 
-    stats = {
+    stats: Dict[str, object] = {
+        "journal": journal,
+        "title": "",
+        "cn_abstract_chars": 0,
+        "warnings": [],
         "tables": 0,
         "table_data_rows": 0,
         "equations": 0,
@@ -1523,6 +1546,8 @@ def convert_markdown_to_docx(md_path: Path, out_docx: Path) -> Dict[str, int]:
     first_section_active = True
     pending_table_title: Optional[str] = None
     in_landscape_table_block = False
+    # For 《审计研究》 (`audit_research`), defer English title/abstract/keywords to AFTER references!
+    deferred_english_elements: List[ET.Element] = []
 
     i = 0
     n = len(lines)
@@ -1535,6 +1560,10 @@ def convert_markdown_to_docx(md_path: Path, out_docx: Path) -> Dict[str, int]:
         # 1. Main Title (# ...)
         if s.startswith("# ") and not s.startswith("## "):
             title_txt = s[2:].strip()
+            stats["title"] = title_txt
+            main_part = re.split(r"[—－:：]", title_txt)[0].strip()
+            if journal == "audit_econ" and len(main_part) > 20:
+                stats["warnings"].append(f"《审计与经济研究》主标题建议不超过20字，当前主标题为 {len(main_part)} 字：{main_part}")
             p = make_paragraph(align="center", before=120, after=100, line=280, keep_next=True)
             append_rich_text(p, title_txt, east_asia="黑体", size_hp=36, bold=True)  # 18pt (小二号黑体居中)
             body.append(p)
@@ -1551,8 +1580,11 @@ def convert_markdown_to_docx(md_path: Path, out_docx: Path) -> Dict[str, int]:
         ):
             en_title = s[2:-2].strip()
             p = make_paragraph(align="center", before=40, after=200, line=260, keep_next=True)
-            add_run(p, en_title, east_asia="宋体", ascii_font="Times New Roman", size_hp=24, bold=True)  # 12pt (2 balanced lines)
-            body.append(p)
+            add_run(p, en_title, east_asia="宋体", ascii_font="Times New Roman", size_hp=24, bold=True)
+            if journal == "audit_research":
+                deferred_english_elements.append(p)
+            else:
+                body.append(p)
             i += 1
             continue
 
@@ -1673,9 +1705,7 @@ def convert_markdown_to_docx(md_path: Path, out_docx: Path) -> Dict[str, int]:
         img_m = re.match(r"^!\[(.*?)\]\((.*?)\)$", s)
         if img_m:
             rel_path = img_m.group(2)
-            abs_img = (base_dir / rel_path).resolve()
-            if not abs_img.exists():
-                raise FileNotFoundError(f"Embedded figure not found: {abs_img}")
+            abs_img = _resolve_figure_path(base_dir, rel_path)
             pw, ph = read_png_size(abs_img)
             img_counter += 1
             rid = f"rIdImg{img_counter}"
@@ -1711,21 +1741,15 @@ def convert_markdown_to_docx(md_path: Path, out_docx: Path) -> Dict[str, int]:
             i += 1
             continue
 
-        # 11. GB/T 7714 References ([1] ... [44])
+        # 11. References: supports BOTH numbered GB/T 7714 ([1] ...) and Author-Year hanging entries
         if in_references and re.match(r"^\[\d+\]\s+", s):
             m_ref = re.match(r"^(\[\d+\])\s+(.*)$", s)
             ref_num, ref_body = m_ref.group(1), m_ref.group(2)
-            # Standard GB/T 7714 hanging indent: 460 twips (~0.81 cm) with tab stop so text aligns crisply
             p = make_paragraph(
-                align="both",
-                before=0,
-                after=50,
-                line=280,
-                left_twips=460,
-                hanging_twips=460,
-                tab_stop_twips=460,
+                align="both", before=0, after=50, line=280,
+                left_twips=460, hanging_twips=460, tab_stop_twips=460,
             )
-            add_run(p, ref_num, east_asia="宋体", ascii_font="Times New Roman", size_hp=18)  # 小五号 9pt
+            add_run(p, ref_num, east_asia="宋体", ascii_font="Times New Roman", size_hp=18)
             r_tab = sub_el(p, w_tag("r"))
             sub_el(r_tab, w_tag("tab"))
             append_rich_text(p, ref_body, east_asia="宋体", ascii_font="Times New Roman", size_hp=18)
@@ -1734,8 +1758,26 @@ def convert_markdown_to_docx(md_path: Path, out_docx: Path) -> Dict[str, int]:
             i += 1
             continue
 
+        if in_references and not s.startswith("#") and not s.startswith("**Abstract**") and not s.startswith("**Keywords**"):
+            p = make_paragraph(align="both", before=0, after=50, line=280, left_twips=420, hanging_twips=420)
+            append_rich_text(p, s, east_asia="宋体", ascii_font="Times New Roman", size_hp=18)
+            body.append(p)
+            stats["references"] += 1
+            i += 1
+            continue
+
         # 12. Front Matter (Abstract / Keywords / CLC / English Abstract / Keywords)
         if s.startswith("**摘要**") or s.startswith("**关键词**") or s.startswith("**中图分类号**"):
+            if s.startswith("**摘要**"):
+                abs_body = re.sub(r"^\*\*摘要\*\*[：:]?\s*", "", s).strip()
+                stats["cn_abstract_chars"] = len(abs_body)
+                if journal == "audit_research" and len(abs_body) > 300:
+                    stats["warnings"].append(f"《审计研究》中文摘要应控制在300字以内，当前约 {len(abs_body)} 字符。")
+                if journal == "audit_econ":
+                    if len(abs_body) > 260:
+                        stats["warnings"].append(f"《审计与经济研究》中文摘要建议约200字，当前约 {len(abs_body)} 字符。")
+                    if abs_body.startswith(("本文", "作者")):
+                        stats["warnings"].append("《审计与经济研究》摘要尽量不用“本文”“作者”作主语。")
             p = make_paragraph(
                 align="both",
                 before=40 if s.startswith("**摘要**") else 20,
@@ -1744,7 +1786,6 @@ def convert_markdown_to_docx(md_path: Path, out_docx: Path) -> Dict[str, int]:
                 first_line_chars=200,
                 first_line_twips=420,
             )
-            # Render Chinese front-matter labels (including trailing colon) in 黑体 bold, content in 宋体
             parts = re.split(r"(\*\*(?:摘要|关键词|中图分类号|文献标识码)\*\*：?)", s)
             for part in parts:
                 if not part:
@@ -1767,7 +1808,10 @@ def convert_markdown_to_docx(md_path: Path, out_docx: Path) -> Dict[str, int]:
                 first_line_twips=420,
             )
             append_rich_text(p, s, east_asia="宋体", ascii_font="Times New Roman", size_hp=20)
-            body.append(p)
+            if journal == "audit_research":
+                deferred_english_elements.append(p)
+            else:
+                body.append(p)
             i += 1
             continue
 
@@ -1800,13 +1844,23 @@ def convert_markdown_to_docx(md_path: Path, out_docx: Path) -> Dict[str, int]:
         body.append(p)
         i += 1
 
+    # Append deferred English title/abstract/keywords after references for 《审计研究》
+    if deferred_english_elements:
+        for el in deferred_english_elements:
+            body.append(el)
+
     # Final section properties (Portrait A4)
     body.append(make_sect_pr(landscape=False, first_section=first_section_active))
 
-    # Serialize document.xml and package .docx zip archive
-    doc_xml = b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n' + ET.tostring(doc, encoding="utf-8")
-    running_title = "年报“言审背离”与审计失败风险"
+    # Dynamic title & anonymous running header (zero hardcoded legacy title!)
+    parsed_title = str(stats["title"] or md_path.stem)
+    running_title = re.split(r"[—－:：]", parsed_title)[0].strip()[:32]
+    stats["running_title"] = running_title
 
+    if check_only:
+        return stats
+
+    doc_xml = b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n' + ET.tostring(doc, encoding="utf-8")
     out_docx.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(out_docx, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("[Content_Types].xml", build_content_types_xml())
@@ -1818,7 +1872,7 @@ def convert_markdown_to_docx(md_path: Path, out_docx: Path) -> Dict[str, int]:
         zf.writestr("word/header1.xml", build_header_xml(running_title))
         zf.writestr("word/header_first.xml", build_blank_header_xml())
         zf.writestr("word/footer1.xml", build_footer_xml())
-        zf.writestr("docProps/core.xml", build_core_xml("年报“言审背离”与审计失败风险——基于预训练语言模型正交语义解耦的经验证据"))
+        zf.writestr("docProps/core.xml", build_core_xml(parsed_title))
         zf.writestr("docProps/app.xml", build_app_xml())
         for arcname, disk_path in media_files:
             zf.write(disk_path, arcname)
@@ -1828,17 +1882,33 @@ def convert_markdown_to_docx(md_path: Path, out_docx: Path) -> Dict[str, int]:
 
 def main() -> None:
     repo_root = Path(__file__).resolve().parent.parent
-    md_path = Path(sys.argv[1]) if len(sys.argv) > 1 else repo_root / "paper_cn" / "C1_1_manuscript_full.md"
-    out_docx = Path(sys.argv[2]) if len(sys.argv) > 2 else repo_root / "paper_cn" / "C1_1_manuscript_submission.docx"
+    parser = argparse.ArgumentParser(description="Export Markdown manuscript to journal-compliant anonymous .docx")
+    parser.add_argument("md_path", nargs="?", default=str(repo_root / "paper_cn" / "C1_1_manuscript_full.md"))
+    parser.add_argument("out_docx", nargs="?", default=str(repo_root / "paper_cn" / "C1_1_manuscript_submission.docx"))
+    parser.add_argument(
+        "--journal",
+        choices=["audit_econ", "acct_econ", "audit_research"],
+        default="audit_econ",
+        help="Target journal layout: audit_econ (《审计与经济研究》), acct_econ (《会计与经济研究》), audit_research (《审计研究》)",
+    )
+    parser.add_argument("--check-only", action="store_true", help="Validate formatting, figures & journal compliance without writing .docx")
+    args = parser.parse_args()
 
-    stats = convert_markdown_to_docx(md_path, out_docx)
-    size_kb = out_docx.stat().st_size / 1024.0
-    print(f"[export_docx] Exported: {out_docx} ({size_kb:.1f} KB)")
+    md_path = Path(args.md_path)
+    out_docx = Path(args.out_docx)
+    stats = convert_markdown_to_docx(md_path, out_docx, journal=args.journal, check_only=args.check_only)
+    if args.check_only:
+        print(f"[export_docx --check-only] journal={args.journal} | title='{stats['title']}' | running='{stats['running_title']}'")
+    else:
+        size_kb = out_docx.stat().st_size / 1024.0
+        print(f"[export_docx] Exported ({args.journal}): {out_docx} ({size_kb:.1f} KB)")
     print(
         f"[export_docx] Summary: {stats['tables']} tables ({stats['table_data_rows']} data rows), "
-        f"{stats['equations']} OMML display equations, {stats['images']} embedded PNG figures, "
-        f"{stats['references']} GB/T 7714 references."
+        f"{stats['equations']} OMML equations, {stats['images']} embedded PNGs, "
+        f"{stats['references']} refs, CN abstract={stats['cn_abstract_chars']} chars."
     )
+    for w in stats["warnings"]:
+        print(f"  [COMPLIANCE WARNING] {w}")
 
 
 if __name__ == "__main__":
